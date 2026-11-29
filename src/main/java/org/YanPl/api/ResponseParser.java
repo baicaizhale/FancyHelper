@@ -34,6 +34,13 @@ public class ResponseParser {
             JsonObject usage = responseJson.getAsJsonObject("usage");
             promptTokens = usage.has("prompt_tokens") ? usage.get("prompt_tokens").getAsLong() : 0;
             completionTokens = usage.has("completion_tokens") ? usage.get("completion_tokens").getAsLong() : 0;
+            // Responses API / Anthropic 的 usage 字段名不同（input_tokens / output_tokens）
+            if (promptTokens == 0 && usage.has("input_tokens")) {
+                promptTokens = usage.get("input_tokens").getAsLong();
+            }
+            if (completionTokens == 0 && usage.has("output_tokens")) {
+                completionTokens = usage.get("output_tokens").getAsLong();
+            }
         }
         // 解析 Token 使用情况 (CloudFlare result.usage 格式)
         else if (responseJson.has("result") && responseJson.get("result").isJsonObject()) {
@@ -72,6 +79,16 @@ public class ResponseParser {
             if (thoughtContent == null) thoughtContent = cfResultContent.thought;
             if (toolCalls == null && cfResultContent.toolCalls != null) {
                 toolCalls = cfResultContent.toolCalls;
+            }
+        }
+
+        // 4. 尝试解析 Anthropic Messages 格式（content 块数组 + 顶层 stop_reason）
+        ParsedContent anthropicContent = parseAnthropicFormat(responseJson);
+        if (anthropicContent != null) {
+            if (textContent == null) textContent = anthropicContent.text;
+            if (thoughtContent == null) thoughtContent = anthropicContent.thought;
+            if (toolCalls == null && anthropicContent.toolCalls != null) {
+                toolCalls = anthropicContent.toolCalls;
             }
         }
 
@@ -116,6 +133,23 @@ public class ResponseParser {
                     return choice.get("finish_reason").getAsString();
                 }
             }
+        }
+        // Anthropic：顶层 stop_reason，max_tokens 映射为 OpenAI 的 length 语义
+        if (responseJson.has("stop_reason") && !responseJson.get("stop_reason").isJsonNull()) {
+            String stopReason = responseJson.get("stop_reason").getAsString();
+            return "max_tokens".equals(stopReason) ? "length" : stopReason;
+        }
+        // OpenAI Responses：status=incomplete + incomplete_details.reason=max_output_tokens 表示截断
+        if (responseJson.has("status") && !responseJson.get("status").isJsonNull()
+                && "incomplete".equals(responseJson.get("status").getAsString())) {
+            if (responseJson.has("incomplete_details") && responseJson.get("incomplete_details").isJsonObject()) {
+                JsonObject details = responseJson.getAsJsonObject("incomplete_details");
+                if (details.has("reason") && !details.get("reason").isJsonNull()
+                        && "max_output_tokens".equals(details.get("reason").getAsString())) {
+                    return "length";
+                }
+            }
+            return "incomplete";
         }
         return null;
     }
@@ -197,6 +231,58 @@ public class ResponseParser {
             }
         }
 
+        return content;
+    }
+
+    /**
+     * 解析 Anthropic Messages 格式。
+     * 判定特征：顶层 content 为块数组（每块带 type），配合 type:"message" 或顶层 stop_reason。
+     * 块类型：text→正文、thinking→思考、tool_use→原生函数调用。
+     */
+    private ParsedContent parseAnthropicFormat(JsonObject responseJson) {
+        if (!responseJson.has("content") || !responseJson.get("content").isJsonArray()) {
+            return null;
+        }
+        boolean isAnthropicShape = (responseJson.has("type") && !responseJson.get("type").isJsonNull()
+                && "message".equals(responseJson.get("type").getAsString()))
+                || responseJson.has("stop_reason");
+        if (!isAnthropicShape) {
+            return null;
+        }
+
+        JsonArray contentBlocks = responseJson.getAsJsonArray("content");
+        ParsedContent content = new ParsedContent();
+        for (int i = 0; i < contentBlocks.size(); i++) {
+            JsonElement el = contentBlocks.get(i);
+            if (!el.isJsonObject()) continue;
+            JsonObject block = el.getAsJsonObject();
+            String blockType = block.has("type") && !block.get("type").isJsonNull()
+                    ? block.get("type").getAsString() : "";
+
+            if ("text".equals(blockType)) {
+                if (block.has("text") && !block.get("text").isJsonNull() && content.text == null) {
+                    content.text = block.get("text").getAsString();
+                }
+            } else if ("thinking".equals(blockType)) {
+                if (block.has("thinking") && !block.get("thinking").isJsonNull() && content.thought == null) {
+                    content.thought = block.get("thinking").getAsString();
+                }
+            } else if ("tool_use".equals(blockType)) {
+                String name = block.has("name") && !block.get("name").isJsonNull()
+                        ? block.get("name").getAsString() : null;
+                if (name != null) {
+                    String callId = block.has("id") && !block.get("id").isJsonNull()
+                            ? block.get("id").getAsString() : null;
+                    // Anthropic 的工具参数是 input 对象，桥接层吃 JSON 字符串，这里序列化
+                    String argsJson = block.has("input") && block.get("input").isJsonObject()
+                            ? block.getAsJsonObject("input").toString() : "";
+                    if (content.toolCalls == null) {
+                        content.toolCalls = new ArrayList<>();
+                    }
+                    content.toolCalls.add(new NativeToolCall(callId, name, argsJson));
+                }
+            }
+        }
         return content;
     }
 
