@@ -484,11 +484,10 @@ public class LLMClient {
     }
 
     /**
-     * 原生函数调用门控：开关开启 && 模型支持 && 会话未降级时，把 tools 数组挂到请求体。
-     * @param responsesFormat true 输出 Responses API 格式（gpt-oss），false 输出 OpenAI chat/completions 格式
+     * 原生函数调用门控：开关开启 && 模型支持 && 会话未降级时，把 tools 数组按对应协议格式挂到请求体。
      */
     private void attachNativeTools(JsonObject bodyJson, org.bukkit.entity.Player player,
-                                   DialogueSession session, String model, boolean responsesFormat) {
+                                   DialogueSession session, String model, org.YanPl.manager.ToolRegistry.ToolFormat format) {
         // chatSimple 等一次性调用无玩家，不挂 tools
         if (player == null) {
             return;
@@ -499,11 +498,11 @@ public class LLMClient {
         if (!nativeActive) {
             return;
         }
-        bodyJson.add("tools", org.YanPl.manager.ToolRegistry.buildToolsArray(plugin, player, session, responsesFormat));
+        bodyJson.add("tools", org.YanPl.manager.ToolRegistry.buildToolsArray(plugin, player, session, format));
         // OpenAI chat/completions 格式：显式声明并行调用与自动选择。
         // Cloudflare Workers AI（gemma 等）缺少 parallel_tool_calls 时会退化到单调用，
-        // 导致"请同时给我苹果和木头"只返回一个工具调用。Responses API 无此字段。
-        if (!responsesFormat) {
+        // 导致"请同时给我苹果和木头"只返回一个工具调用。Responses/Anthropic 无此字段组合。
+        if (format == org.YanPl.manager.ToolRegistry.ToolFormat.CHAT_COMPLETIONS) {
             bodyJson.addProperty("parallel_tool_calls", true);
             bodyJson.addProperty("tool_choice", "auto");
         }
@@ -542,6 +541,146 @@ public class LLMClient {
     }
 
     /**
+     * 附加主对话采样温度（Anthropic 协议限定 0.0-1.0，超出范围会被上游 400，这里钳制）。
+     * 配置为 null（未配置）时不发送字段，跟随模型默认。
+     */
+    private void attachTemperatureAnthropic(JsonObject bodyJson) {
+        Double temperature = plugin.getConfigManager().getFancyTemperature();
+        if (temperature != null) {
+            bodyJson.addProperty("temperature", Math.max(0.0, Math.min(1.0, temperature)));
+        }
+    }
+
+    /** Bearer 鉴权请求头（OpenAI 兼容 / Cloudflare 等通用）。 */
+    private java.util.Map<String, String> bearerHeaders(String apiKey) {
+        java.util.Map<String, String> headers = new java.util.LinkedHashMap<>();
+        headers.put("Authorization", "Bearer " + apiKey);
+        headers.put("Content-Type", "application/json; charset=utf-8");
+        return headers;
+    }
+
+    /** Anthropic Messages 协议请求头：x-api-key 鉴权 + 固定版本号。 */
+    private java.util.Map<String, String> anthropicHeaders(String apiKey) {
+        java.util.Map<String, String> headers = new java.util.LinkedHashMap<>();
+        headers.put("x-api-key", apiKey);
+        headers.put("anthropic-version", "2023-06-01");
+        headers.put("Content-Type", "application/json; charset=utf-8");
+        return headers;
+    }
+
+    /** 统一构建 POST 请求：按序套用请求头并挂超时。 */
+    private HttpRequest buildPostRequest(String url, java.util.Map<String, String> headers, String body) {
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+                .uri(URI.create(url))
+                .timeout(Duration.ofSeconds(plugin.getConfigManager().getApiTimeoutSeconds()))
+                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+        for (java.util.Map.Entry<String, String> entry : headers.entrySet()) {
+            builder.header(entry.getKey(), entry.getValue());
+        }
+        return builder.build();
+    }
+
+    /** Anthropic 端点补全：官方/网关的裸域名、带 /v1、完整 /v1/messages 三种写法统一收敛到 /v1/messages。 */
+    private String buildAnthropicApiUrl(String apiUrl) {
+        if (apiUrl.contains("/v1/messages")) {
+            return apiUrl;
+        }
+        String base = apiUrl;
+        while (base.endsWith("/")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        if (base.endsWith("/v1")) {
+            return base + "/messages";
+        }
+        return base + "/v1/messages";
+    }
+
+    /** Responses 端点补全：裸域名/带 /v1/旧 chat-completions 写法统一收敛到 Responses 端点。 */
+    private String buildResponsesApiUrl(String apiUrl) {
+        if (apiUrl.contains("/responses")) {
+            return apiUrl;
+        }
+        String base = apiUrl;
+        while (base.endsWith("/")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        if (base.contains("/chat/completions")) {
+            // 用户沿用旧端点配置时自动切换到 responses
+            return base.replace("/chat/completions", "/responses");
+        }
+        if (base.endsWith("/v1")) {
+            return base + "/responses";
+        }
+        return base + "/v1/responses";
+    }
+
+    /**
+     * 从 OpenAI 形态消息数组构建 Anthropic Messages 请求体：
+     * system 消息摘出拼到顶层 system 字段，其余 user/assistant 纯文本消息直传；
+     * max_tokens 为协议必填字段。
+     */
+    private JsonObject buildAnthropicBody(JsonArray messagesArray, String model, boolean stream) {
+        JsonArray chatMessages = new JsonArray();
+        StringBuilder systemBuffer = new StringBuilder();
+        for (JsonElement element : messagesArray) {
+            JsonObject m = element.getAsJsonObject();
+            if ("system".equalsIgnoreCase(m.get("role").getAsString())) {
+                if (systemBuffer.length() > 0) {
+                    systemBuffer.append("\n\n");
+                }
+                systemBuffer.append(m.get("content").getAsString());
+            } else {
+                chatMessages.add(m);
+            }
+        }
+        JsonObject bodyJson = new JsonObject();
+        bodyJson.addProperty("model", model);
+        bodyJson.addProperty("max_tokens", plugin.getConfigManager().getAnthropicMaxTokens());
+        if (systemBuffer.length() > 0) {
+            bodyJson.addProperty("system", systemBuffer.toString());
+        }
+        bodyJson.add("messages", chatMessages);
+        attachTemperatureAnthropic(bodyJson);
+        if (stream) {
+            bodyJson.addProperty("stream", true);
+        }
+        return bodyJson;
+    }
+
+    /**
+     * 构建 OpenAI Responses 请求体：system 消息摘出拼到 instructions 字段，
+     * 其余消息作为 input 数组直传（content 为字符串的简化形态，官方协议支持）。
+     */
+    private JsonObject buildResponsesBody(JsonArray messagesArray, String model, boolean stream) {
+        JsonArray inputItems = new JsonArray();
+        StringBuilder systemBuffer = new StringBuilder();
+        for (JsonElement element : messagesArray) {
+            JsonObject m = element.getAsJsonObject();
+            if ("system".equalsIgnoreCase(m.get("role").getAsString())) {
+                if (systemBuffer.length() > 0) {
+                    systemBuffer.append("\n\n");
+                }
+                systemBuffer.append(m.get("content").getAsString());
+            } else {
+                inputItems.add(m);
+            }
+        }
+        JsonObject bodyJson = new JsonObject();
+        bodyJson.addProperty("model", model);
+        if (systemBuffer.length() > 0) {
+            bodyJson.addProperty("instructions", systemBuffer.toString());
+        }
+        bodyJson.add("input", inputItems);
+        // Responses API 的输出上限字段名与 chat/completions 不同
+        bodyJson.addProperty("max_output_tokens", 10000);
+        attachTemperature(bodyJson);
+        if (stream) {
+            bodyJson.addProperty("stream", true);
+        }
+        return bodyJson;
+    }
+
+    /**
      * 400/422 硬拒回退：克隆请求体并去掉 tools 字段，重试走文本协议。
      * tool_choice/parallel_tool_calls 与 tools 配对，一并移除，避免无 tools 时残留触发部分 provider 报错。
      */
@@ -558,8 +697,9 @@ public class LLMClient {
     /**
      * 原生函数调用被 provider 拒绝后的通用回退：去 tools 重试同一条请求。
      * 标记会话降级（后续不再发 tools），返回重试结果；重试仍失败则返回 null（由调用方按原错误处理）。
+     * 请求头由调用方给定（Bearer / Anthropic x-api-key 两种鉴权形态都能复用）。
      */
-    private AIResponse retryWithoutTools(String apiUrl, String apiKey, String requestBody, String failedBody,
+    private AIResponse retryWithoutTools(String apiUrl, java.util.Map<String, String> headers, String requestBody, String failedBody,
                                          DialogueSession session) {
         try {
             plugin.getLogger().warning("[AI] provider 拒绝原生函数调用（400/422），降级为文本协议重试...");
@@ -567,13 +707,7 @@ public class LLMClient {
             JsonObject noTools = stripTools(bodyJson);
             session.setNativeToolsDegraded(true);
             String retryBody = gson.toJson(noTools);
-            HttpRequest retry = HttpRequest.newBuilder()
-                    .uri(URI.create(apiUrl))
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", "Bearer " + apiKey)
-                    .timeout(Duration.ofSeconds(plugin.getConfigManager().getApiTimeoutSeconds()))
-                    .POST(HttpRequest.BodyPublishers.ofString(retryBody, StandardCharsets.UTF_8))
-                    .build();
+            HttpRequest retry = buildPostRequest(apiUrl, headers, retryBody);
             HttpResponse<String> resp = sendWithRetry(retry);
             if (resp.statusCode() == 200) {
                 logInteraction(session, retryBody, resp.body());
@@ -654,6 +788,10 @@ public class LLMClient {
         if (plugin.getConfigManager().isDeepSeekAi()) {
             return chatWithDeepSeek(player, session, systemPrompts);
         }
+        // 检测是否启用 Anthropic Messages 协议
+        if (plugin.getConfigManager().isAnthropicAi()) {
+            return chatWithAnthropic(player, session, systemPrompts);
+        }
         // 检测是否启用 OpenAI 模式
         if ("openai".equalsIgnoreCase(plugin.getConfigManager().getProvider())) {
             return chatWithOpenAI(player, session, systemPrompts);
@@ -689,7 +827,7 @@ public class LLMClient {
         bodyJson.add("messages", messagesArray);
         bodyJson.addProperty("max_tokens", 10000);
         attachTemperature(bodyJson);
-        attachNativeTools(bodyJson, player, session, model, false);
+        attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.CHAT_COMPLETIONS);
 
         String requestBody = gson.toJson(bodyJson);
 
@@ -722,7 +860,7 @@ public class LLMClient {
             plugin.getLogger().warning("[FancyConsole] API 错误: " + response.statusCode() + " " + responseBody);
             // 原生函数调用被 provider 拒绝（400/422）：去掉 tools 重试，走文本协议
             if (requestBody.contains("\"tools\"") && (response.statusCode() == 400 || response.statusCode() == 422)) {
-                AIResponse degraded = retryWithoutTools(apiUrl, apiKey, requestBody, responseBody, session);
+                AIResponse degraded = retryWithoutTools(apiUrl, bearerHeaders(apiKey), requestBody, responseBody, session);
                 if (degraded != null) {
                     return degraded;
                 }
@@ -754,7 +892,117 @@ public class LLMClient {
             plugin.getLogger().warning("[AI] OpenAI 模型名称为空，已回退到默认值: " + model);
         }
 
+        // openai.protocol: responses 时走 Responses API 构建（chat-completions 为默认，行为与旧版一致）
+        if (plugin.getConfigManager().isOpenAiResponsesProtocol()) {
+            return chatWithResponsesCompat(player, session, systemPrompts, apiUrl, apiKey, model);
+        }
         return chatWithOpenAICompat(player, session, systemPrompts, apiUrl, apiKey, model);
+    }
+
+    /**
+     * OpenAI Responses API 对话核心流程（openai.provider 且 protocol=responses 时使用）
+     */
+    private AIResponse chatWithResponsesCompat(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts,
+                                               String apiUrl, String apiKey, String model) throws IOException {
+        apiUrl = buildResponsesApiUrl(apiUrl);
+        if (plugin.getConfigManager().isDebug()) {
+            plugin.getLogger().info("[AI 请求] 使用 OpenAI Responses API: " + apiUrl);
+            plugin.getLogger().info("[AI 请求] 模型: " + model);
+        }
+
+        JsonArray messagesArray = buildMessagesArray(player, session, systemPrompts, false);
+        JsonObject bodyJson = buildResponsesBody(messagesArray, model, false);
+        attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.RESPONSES);
+
+        String bodyString = gson.toJson(bodyJson);
+
+        try {
+            HttpResponse<String> response = sendWithRetryable(apiUrl, bearerHeaders(apiKey), bodyString);
+            String responseBody = response.body();
+            int statusCode = response.statusCode();
+
+            // 记录原始输入和输出到调试日志文件
+            logInteraction(session, bodyString, responseBody);
+
+            if (statusCode != 200) {
+                // 特殊处理 Content Exists Risk（内容风控）
+                if (statusCode == 400 && responseBody != null && responseBody.contains("Content Exists Risk")) {
+                    plugin.getLogger().warning("[AI 错误] 对话内容触发了内容风控 (Content Exists Risk)");
+                    throw new IOException("§zFancyHelper§b§r §7> §f对话内容触发了风控，请新建对话后重试");
+                }
+
+                // 原生函数调用被 provider 拒绝（400/422）：去掉 tools 重试，走文本协议
+                if ((statusCode == 400 || statusCode == 422) && bodyString.contains("\"tools\"")) {
+                    AIResponse degraded = retryWithoutTools(apiUrl, bearerHeaders(apiKey), bodyString, responseBody, session);
+                    if (degraded != null) {
+                        return degraded;
+                    }
+                }
+
+                throw new IOException("§zFancyHelper§b§r §7> §fAPI 请求失败 (" + statusCode + ")");
+            }
+
+            JsonObject resultJson = gson.fromJson(responseBody, JsonObject.class);
+            return responseParser.parseResponse(resultJson);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Responses API 调用被中断: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 使用 Anthropic Messages 协议进行对话（官方 Claude API 或任意兼容网关）
+     */
+    private AIResponse chatWithAnthropic(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts) throws IOException {
+        String apiUrl = buildAnthropicApiUrl(plugin.getConfigManager().getAnthropicApiUrl());
+        String apiKey = plugin.getConfigManager().getAnthropicApiKey();
+        String model = plugin.getConfigManager().getAnthropicModel();
+
+        if (apiKey == null || apiKey.isEmpty()) {
+            throw new IOException("§zFancyHelper§b§r §7> §f请先在配置文件中设置 anthropic.api_key。");
+        }
+        if (model == null || model.isEmpty()) {
+            model = "claude-sonnet-4-5";
+            plugin.getLogger().warning("[AI] Anthropic 模型名称为空，已回退到默认值: " + model);
+        }
+
+        if (plugin.getConfigManager().isDebug()) {
+            plugin.getLogger().info("[AI 请求] 使用 Anthropic Messages API: " + apiUrl);
+            plugin.getLogger().info("[AI 请求] 模型: " + model);
+        }
+
+        JsonArray messagesArray = buildMessagesArray(player, session, systemPrompts, false);
+        JsonObject bodyJson = buildAnthropicBody(messagesArray, model, false);
+        attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.ANTHROPIC);
+
+        String bodyString = gson.toJson(bodyJson);
+
+        try {
+            HttpResponse<String> response = sendWithRetryable(apiUrl, anthropicHeaders(apiKey), bodyString);
+            String responseBody = response.body();
+            int statusCode = response.statusCode();
+
+            // 记录原始输入和输出到调试日志文件
+            logInteraction(session, bodyString, responseBody);
+
+            if (statusCode != 200) {
+                // 原生函数调用被 provider 拒绝（400/422）：去掉 tools 重试，走文本协议
+                if ((statusCode == 400 || statusCode == 422) && bodyString.contains("\"tools\"")) {
+                    AIResponse degraded = retryWithoutTools(apiUrl, anthropicHeaders(apiKey), bodyString, responseBody, session);
+                    if (degraded != null) {
+                        return degraded;
+                    }
+                }
+
+                throw new IOException("§zFancyHelper§b§r §7> §fAPI 请求失败 (" + statusCode + ")");
+            }
+
+            JsonObject resultJson = gson.fromJson(responseBody, JsonObject.class);
+            return responseParser.parseResponse(resultJson);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Anthropic API 调用被中断: " + e.getMessage(), e);
+        }
     }
 
     /**
@@ -770,6 +1018,68 @@ public class LLMClient {
         String model = plugin.getConfigManager().getDeepSeekModel();
         return chatWithOpenAICompat(player, session, systemPrompts,
                 "https://api.deepseek.com/chat/completions", apiKey, model);
+    }
+
+    /**
+     * 发送 POST 并对临时性错误（429/5xx）做指数退避重试（最多 3 次，带玩家回调）。
+     * 各协议（chat-completions / Responses / Anthropic）共用的发送层；
+     * 返回最终响应（可能仍是非 200，由调用方按各自协议处理错误）。
+     */
+    private HttpResponse<String> sendWithRetryable(String apiUrl, java.util.Map<String, String> headers,
+                                                   String bodyString) throws IOException, InterruptedException {
+        HttpRequest request = buildPostRequest(apiUrl, headers, bodyString);
+        HttpResponse<String> response = sendWithRetry(request);
+        String responseBody = response.body();
+        int statusCode = response.statusCode();
+        if (plugin.getConfigManager().isDebug()) {
+            plugin.getLogger().info("[AI 响应] 状态码: " + statusCode);
+        }
+
+        // 处理临时性错误（可重试），包括：429、500、502、503、504
+        int maxRetries = 3;
+        int retryCount = 0;
+        while (isRetryableError(statusCode) && retryCount < maxRetries) {
+            retryCount++;
+
+            String errorType = getErrorTypeDescription(statusCode);
+            long waitSeconds = extractRetryAfter(response);
+
+            if (waitSeconds <= 0) {
+                // 使用指数退避策略：2秒、4秒、8秒
+                waitSeconds = (long) Math.pow(2, retryCount);
+            }
+
+            plugin.getLogger().warning("[AI 重试] 收到 " + statusCode + " " + errorType + "，等待 " + waitSeconds + " 秒后重试 (" + retryCount + "/" + maxRetries + ")...");
+
+            // 触发重试回调，通知玩家正在重试
+            if (retryCallback != null) {
+                if (statusCode == 429) {
+                    // 429 错误使用特殊配色：黄色⁕ 白色
+                    retryCallback.accept(statusCode, "请求速率达到上限，正在重试...");
+                } else {
+                    // 其他错误使用普通配色
+                    retryCallback.accept(statusCode, "服务器繁忙，正在重试...");
+                }
+            }
+
+            try {
+                Thread.sleep(waitSeconds * 1000);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                plugin.getLogger().warning("[AI 错误] OpenAI API 调用被中断: " + ie.getMessage());
+                throw new IOException("OpenAI API 调用被中断: " + ie.getMessage(), ie);
+            }
+
+            // 重新发送请求
+            response = sendWithRetry(request);
+            responseBody = response.body();
+            statusCode = response.statusCode();
+
+            if (plugin.getConfigManager().isDebug()) {
+                plugin.getLogger().info("[AI 响应] 重试后状态码: " + statusCode);
+            }
+        }
+        return response;
     }
 
     /**
@@ -813,7 +1123,7 @@ public class LLMClient {
         bodyJson.add("messages", messagesArray);
         bodyJson.addProperty("max_tokens", 10000);
         attachTemperature(bodyJson);
-        attachNativeTools(bodyJson, player, session, model, false);
+        attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.CHAT_COMPLETIONS);
 
         // 对于支持推理参数的模型（如 deepseek-reasoner、o1、qwen-max 等），添加推理参数
         if (model.contains("reasoner") || model.contains("o1") || model.contains("deepseek") || model.contains("qwen")) {
@@ -825,65 +1135,9 @@ public class LLMClient {
         }
 
         try {
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(apiUrl))
-                    .header("Authorization", "Bearer " + apiKey)
-                    .header("Content-Type", "application/json; charset=utf-8")
-                    .timeout(Duration.ofSeconds(plugin.getConfigManager().getApiTimeoutSeconds()))
-                    .POST(HttpRequest.BodyPublishers.ofString(bodyString, StandardCharsets.UTF_8))
-                    .build();
-
-            HttpResponse<String> response = sendWithRetry(request);
+            HttpResponse<String> response = sendWithRetryable(apiUrl, bearerHeaders(apiKey), bodyString);
             String responseBody = response.body();
             int statusCode = response.statusCode();
-            if (plugin.getConfigManager().isDebug()) {
-                plugin.getLogger().info("[AI 响应] 状态码: " + statusCode);
-            }
-
-            // 处理临时性错误（可重试），包括：429、500、502、503、504
-            int maxRetries = 3;
-            int retryCount = 0;
-            while (isRetryableError(statusCode) && retryCount < maxRetries) {
-                retryCount++;
-                
-                String errorType = getErrorTypeDescription(statusCode);
-                long waitSeconds = extractRetryAfter(response);
-                
-                if (waitSeconds <= 0) {
-                    // 使用指数退避策略：2秒、4秒、8秒
-                    waitSeconds = (long) Math.pow(2, retryCount);
-                }
-                
-                plugin.getLogger().warning("[AI 重试] 收到 " + statusCode + " " + errorType + "，等待 " + waitSeconds + " 秒后重试 (" + retryCount + "/" + maxRetries + ")...");
-                
-                // 触发重试回调，通知玩家正在重试
-                if (retryCallback != null) {
-                    if (statusCode == 429) {
-                        // 429 错误使用特殊配色：黄色⁕ 白色
-                        retryCallback.accept(statusCode, "请求速率达到上限，正在重试...");
-                    } else {
-                        // 其他错误使用普通配色
-                        retryCallback.accept(statusCode, "服务器繁忙，正在重试...");
-                    }
-                }
-                
-                try {
-                    Thread.sleep(waitSeconds * 1000);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    plugin.getLogger().warning("[AI 错误] OpenAI API 调用被中断: " + ie.getMessage());
-                    throw new IOException("OpenAI API 调用被中断: " + ie.getMessage(), ie);
-                }
-                
-                // 重新发送请求
-                response = sendWithRetry(request);
-                responseBody = response.body();
-                statusCode = response.statusCode();
-                
-                if (plugin.getConfigManager().isDebug()) {
-                    plugin.getLogger().info("[AI 响应] 重试后状态码: " + statusCode);
-                }
-            }
 
             // 调试日志：输出响应体前 500 个字符
             if (responseBody != null && plugin.getConfigManager().isDebug()) {
@@ -903,7 +1157,7 @@ public class LLMClient {
 
                 // 原生函数调用被 provider 拒绝（400/422）：去掉 tools 重试，走文本协议
                 if ((statusCode == 400 || statusCode == 422) && bodyString.contains("\"tools\"")) {
-                    AIResponse degraded = retryWithoutTools(apiUrl, apiKey, bodyString, responseBody, session);
+                    AIResponse degraded = retryWithoutTools(apiUrl, bearerHeaders(apiKey), bodyString, responseBody, session);
                     if (degraded != null) {
                         return degraded;
                     }
@@ -1127,10 +1381,10 @@ public class LLMClient {
             reasoning.addProperty("summary", "detailed");
             bodyJson.add("reasoning", reasoning);
             // Responses API 格式的 tools（gpt-oss 原生支持函数调用）
-            attachNativeTools(bodyJson, player, session, model, true);
+            attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.RESPONSES);
         } else {
             bodyJson.add("messages", messagesArray);
-            attachNativeTools(bodyJson, player, session, model, false);
+            attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.CHAT_COMPLETIONS);
             if (model.contains("gpt") || model.contains("o1") || model.contains("deepseek-reasoner")) {
             }
         }
@@ -1297,6 +1551,9 @@ public class LLMClient {
         if (plugin.getConfigManager().isDeepSeekAi()) {
             return chatWithDeepSeek(null, tempSession, defaultPrompts);
         }
+        if (plugin.getConfigManager().isAnthropicAi()) {
+            return chatWithAnthropic(null, tempSession, defaultPrompts);
+        }
         if ("openai".equalsIgnoreCase(plugin.getConfigManager().getProvider())) {
             return chatWithOpenAI(null, tempSession, defaultPrompts);
         }
@@ -1324,6 +1581,9 @@ public class LLMClient {
         if (plugin.getConfigManager().isDeepSeekAi()) {
             return chatWithDeepSeek(null, tempSession, prompts);
         }
+        if (plugin.getConfigManager().isAnthropicAi()) {
+            return chatWithAnthropic(null, tempSession, prompts);
+        }
         if ("openai".equalsIgnoreCase(plugin.getConfigManager().getProvider())) {
             return chatWithOpenAI(null, tempSession, prompts);
         }
@@ -1346,7 +1606,13 @@ public class LLMClient {
         if (plugin.getConfigManager().isDeepSeekAi()) {
             return generateTitleWithDeepSeek(firstMessage);
         }
+        if (plugin.getConfigManager().isAnthropicAi()) {
+            return generateTitleWithAnthropic(firstMessage);
+        }
         if ("openai".equalsIgnoreCase(provider)) {
+            if (plugin.getConfigManager().isOpenAiResponsesProtocol()) {
+                return generateTitleWithResponses(firstMessage);
+            }
             return generateTitleWithOpenAI(firstMessage);
         } else {
             return generateTitleWithCloudFlare(firstMessage);
@@ -1620,6 +1886,133 @@ public class LLMClient {
         return null;
     }
 
+    /** Anthropic 标题重试循环（与 DeepSeek 路径同构） */
+    private String generateTitleWithAnthropic(String firstMessage) throws IOException {
+        int maxRetries = 4;
+        boolean reachedApi = false;
+
+        for (int attempt = 1; attempt <= maxRetries; attempt++) {
+            try {
+                String title = generateTitleFromAnthropic(firstMessage);
+                if (title != null) {
+                    return title;
+                }
+                reachedApi = true;
+                plugin.getLogger().warning("[标题生成] 第 " + attempt + " 次尝试 JSON 解析失败");
+            } catch (Exception e) {
+                plugin.getLogger().warning("[标题生成] 第 " + attempt + " 次尝试失败: " + e.getMessage());
+            }
+        }
+
+        if (reachedApi) {
+            return "";
+        }
+        return null;
+    }
+
+    /**
+     * Anthropic Messages 协议标题生成：system 走顶层字段，max_tokens 协议必填
+     */
+    private String generateTitleFromAnthropic(String firstMessage) throws IOException {
+        String apiKey = plugin.getConfigManager().getAnthropicApiKey();
+        if (apiKey == null || apiKey.isEmpty()) {
+            throw new IOException("未配置 Anthropic API Key");
+        }
+        String apiUrl = buildAnthropicApiUrl(plugin.getConfigManager().getAnthropicApiUrl());
+        String model = plugin.getConfigManager().getAnthropicModel();
+
+        JsonArray messagesArray = new JsonArray();
+        JsonObject userMsg = new JsonObject();
+        userMsg.addProperty("role", "user");
+        userMsg.addProperty("content", "Label this: " + firstMessage);
+        messagesArray.add(userMsg);
+
+        JsonObject bodyJson = new JsonObject();
+        bodyJson.addProperty("model", model);
+        bodyJson.addProperty("max_tokens", Math.min(1024, plugin.getConfigManager().getAnthropicMaxTokens()));
+        bodyJson.addProperty("system", "Title labeling task. Output ONLY: {\"title\": \"topic summary\"}. Describe the TOPIC of the message, do NOT repeat it. Same language.");
+        bodyJson.add("messages", messagesArray);
+        bodyJson.addProperty("temperature", 0.3);
+
+        String bodyString = gson.toJson(bodyJson);
+        return postTitleRequest(apiUrl, anthropicHeaders(apiKey), bodyString);
+    }
+
+    /** Responses 标题重试循环（与 DeepSeek 路径同构） */
+    private String generateTitleWithResponses(String firstMessage) throws IOException {
+        int maxRetries = 4;
+        boolean reachedApi = false;
+
+        for (int attempt = 1; attempt <= maxRetries; attempt++) {
+            try {
+                String title = generateTitleFromResponses(firstMessage);
+                if (title != null) {
+                    return title;
+                }
+                reachedApi = true;
+                plugin.getLogger().warning("[标题生成] 第 " + attempt + " 次尝试 JSON 解析失败");
+            } catch (Exception e) {
+                plugin.getLogger().warning("[标题生成] 第 " + attempt + " 次尝试失败: " + e.getMessage());
+            }
+        }
+
+        if (reachedApi) {
+            return "";
+        }
+        return null;
+    }
+
+    /**
+     * OpenAI Responses 协议标题生成：system 走 instructions，消息走 input
+     */
+    private String generateTitleFromResponses(String firstMessage) throws IOException {
+        String apiKey = plugin.getConfigManager().getOpenAiApiKey();
+        if (apiKey == null || apiKey.isEmpty()) {
+            throw new IOException("未配置 OpenAI API Key");
+        }
+        String apiUrl = buildResponsesApiUrl(plugin.getConfigManager().getOpenAiApiUrl());
+        String model = plugin.getConfigManager().getOpenAiModel();
+
+        JsonArray messagesArray = new JsonArray();
+        JsonObject userMsg = new JsonObject();
+        userMsg.addProperty("role", "user");
+        userMsg.addProperty("content", "Label this: " + firstMessage);
+        messagesArray.add(userMsg);
+
+        JsonObject bodyJson = new JsonObject();
+        bodyJson.addProperty("model", model);
+        bodyJson.addProperty("instructions", "Title labeling task. Output ONLY: {\"title\": \"topic summary\"}. Describe the TOPIC of the message, do NOT repeat it. Same language.");
+        bodyJson.add("input", messagesArray);
+        bodyJson.addProperty("max_output_tokens", 1000);
+        bodyJson.addProperty("temperature", 0.3);
+
+        String bodyString = gson.toJson(bodyJson);
+        return postTitleRequest(apiUrl, bearerHeaders(apiKey), bodyString);
+    }
+
+    /** 标题请求公共发送层：发 POST，非 200 抛错，200 交给 parseTitleFromResponse */
+    private String postTitleRequest(String apiUrl, java.util.Map<String, String> headers, String bodyString) throws IOException {
+        try {
+            HttpRequest request = buildPostRequest(apiUrl, headers, bodyString);
+            HttpResponse<String> response = sendWithRetry(request);
+            String responseBody = response.body();
+
+            if (plugin.getConfigManager().isDebug()) {
+                plugin.getLogger().info("[标题生成] 响应 (" + response.statusCode() + "): " + responseBody);
+            }
+
+            if (response.statusCode() != 200) {
+                plugin.getLogger().warning("[标题生成] API 错误: " + response.statusCode());
+                throw new IOException("标题生成失败: " + response.statusCode());
+            }
+
+            return parseTitleFromResponse(responseBody);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("标题生成被中断: " + e.getMessage(), e);
+        }
+    }
+
     private String generateTitleFromOpenAI(String firstMessage, String apiUrl, String apiKey, String model) throws IOException {
         if (apiKey == null || apiKey.isEmpty()) {
             throw new IOException("未配置 OpenAI API Key");
@@ -1774,6 +2167,9 @@ public class LLMClient {
         if (plugin.getConfigManager().isDeepSeekAi()) {
             return chatStreamingWithDeepSeek(player, session, systemPrompts, streamingHandler);
         }
+        if (plugin.getConfigManager().isAnthropicAi()) {
+            return chatStreamingWithAnthropic(player, session, systemPrompts, streamingHandler);
+        }
         if ("openai".equalsIgnoreCase(plugin.getConfigManager().getProvider())) {
             return chatStreamingWithOpenAI(player, session, systemPrompts, streamingHandler);
         }
@@ -1814,7 +2210,7 @@ public class LLMClient {
         bodyJson.addProperty("max_tokens", maxTokens);
         bodyJson.addProperty("stream", true);
         attachTemperature(bodyJson);
-        attachNativeTools(bodyJson, player, session, model, false);
+        attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.CHAT_COMPLETIONS);
         attachThinkingControl(bodyJson, model, noThinking, true);
 
         if (plugin.getConfigManager().isDebug()) {
@@ -1875,10 +2271,102 @@ public class LLMClient {
      * 使用 OpenAI 兼容 API 进行流式对话
      */
     private String chatStreamingWithOpenAI(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts, StreamingHandler streamingHandler) throws IOException {
-        return chatStreamingWithOpenAICompat(player, session, systemPrompts, streamingHandler,
-                plugin.getConfigManager().getOpenAiApiUrl(),
-                plugin.getConfigManager().getOpenAiApiKey(),
-                plugin.getConfigManager().getOpenAiModel());
+        String apiUrl = plugin.getConfigManager().getOpenAiApiUrl();
+        String apiKey = plugin.getConfigManager().getOpenAiApiKey();
+        String model = plugin.getConfigManager().getOpenAiModel();
+        // openai.protocol: responses 时走 Responses API 构建（chat-completions 为默认，行为与旧版一致）
+        if (plugin.getConfigManager().isOpenAiResponsesProtocol()) {
+            return chatStreamingWithResponsesCompat(player, session, systemPrompts, streamingHandler, apiUrl, apiKey, model);
+        }
+        return chatStreamingWithOpenAICompat(player, session, systemPrompts, streamingHandler, apiUrl, apiKey, model);
+    }
+
+    /**
+     * OpenAI Responses API 流式对话（openai.provider 且 protocol=responses 时使用）
+     */
+    private String chatStreamingWithResponsesCompat(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts,
+                                                    StreamingHandler streamingHandler, String apiUrl, String apiKey, String model) throws IOException {
+        if (apiKey == null || apiKey.isEmpty()) {
+            throw new IOException("错误: 请先在配置文件中设置 openai.api_key。");
+        }
+        if (model == null || model.isEmpty()) {
+            model = "gpt-4o";
+        }
+
+        apiUrl = buildResponsesApiUrl(apiUrl);
+        if (plugin.getConfigManager().isDebug()) {
+            plugin.getLogger().info("[AI 请求] 使用 OpenAI Responses API (流式): " + apiUrl + " 模型: " + model);
+        }
+
+        JsonArray messagesArray = buildMessagesArray(player, session, systemPrompts, false);
+        JsonObject bodyJson = buildResponsesBody(messagesArray, model, true);
+        attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.RESPONSES);
+
+        String bodyString = gson.toJson(bodyJson);
+
+        // 记录系统提示词和请求（流式模式下也需要）
+        logRequestFormatted(session, bodyString);
+
+        try {
+            HttpRequest request = buildPostRequest(apiUrl, bearerHeaders(apiKey), bodyString);
+            HttpResponse<InputStream> response = sendWithRetryStream(request, HttpResponse.BodyHandlers.ofInputStream());
+
+            if (response.statusCode() != 200) {
+                String errorBody = new String(response.body().readAllBytes(), StandardCharsets.UTF_8);
+                throw new IOException("Responses 流式请求失败: " + response.statusCode() + " - " + errorBody);
+            }
+
+            return streamingHandler.processStream(response);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("流式调用被中断: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 使用 Anthropic Messages 协议进行流式对话（官方 Claude API 或任意兼容网关）
+     */
+    private String chatStreamingWithAnthropic(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts,
+                                              StreamingHandler streamingHandler) throws IOException {
+        String apiUrl = buildAnthropicApiUrl(plugin.getConfigManager().getAnthropicApiUrl());
+        String apiKey = plugin.getConfigManager().getAnthropicApiKey();
+        String model = plugin.getConfigManager().getAnthropicModel();
+
+        if (apiKey == null || apiKey.isEmpty()) {
+            throw new IOException("§zFancyHelper§b§r §7> §f请先在配置文件中设置 anthropic.api_key。");
+        }
+        if (model == null || model.isEmpty()) {
+            model = "claude-sonnet-4-5";
+            plugin.getLogger().warning("[AI] Anthropic 模型名称为空，已回退到默认值: " + model);
+        }
+
+        if (plugin.getConfigManager().isDebug()) {
+            plugin.getLogger().info("[AI 请求] 使用 Anthropic Messages API (流式): " + apiUrl + " 模型: " + model);
+        }
+
+        JsonArray messagesArray = buildMessagesArray(player, session, systemPrompts, false);
+        JsonObject bodyJson = buildAnthropicBody(messagesArray, model, true);
+        attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.ANTHROPIC);
+
+        String bodyString = gson.toJson(bodyJson);
+
+        // 记录系统提示词和请求（流式模式下也需要）
+        logRequestFormatted(session, bodyString);
+
+        try {
+            HttpRequest request = buildPostRequest(apiUrl, anthropicHeaders(apiKey), bodyString);
+            HttpResponse<InputStream> response = sendWithRetryStream(request, HttpResponse.BodyHandlers.ofInputStream());
+
+            if (response.statusCode() != 200) {
+                String errorBody = new String(response.body().readAllBytes(), StandardCharsets.UTF_8);
+                throw new IOException("Anthropic 流式请求失败: " + response.statusCode() + " - " + errorBody);
+            }
+
+            return streamingHandler.processStream(response);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("流式调用被中断: " + e.getMessage(), e);
+        }
     }
 
     /** DeepSeek 流式对话（OpenAI 兼容流式，换官方端点与 deepseek 段配置） */
@@ -1918,7 +2406,7 @@ public class LLMClient {
         bodyJson.addProperty("max_tokens", 10000);
         bodyJson.addProperty("stream", true);
         attachTemperature(bodyJson);
-        attachNativeTools(bodyJson, player, session, model, false);
+        attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.CHAT_COMPLETIONS);
 
         if (model.contains("reasoner") || model.contains("o1") || model.contains("deepseek") || model.contains("qwen")) {
         }
@@ -1999,11 +2487,11 @@ public class LLMClient {
             reasoning.addProperty("summary", "detailed");
             bodyJson.add("reasoning", reasoning);
             // Responses 格式 tools（gpt-oss 走非流式，非流式响应天然带完整 function_call）
-            attachNativeTools(bodyJson, player, session, model, true);
+            attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.RESPONSES);
         } else {
             bodyJson.addProperty("stream", true);
             bodyJson.add("messages", messagesArray);
-            attachNativeTools(bodyJson, player, session, model, false);
+            attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.CHAT_COMPLETIONS);
             if (model.contains("gpt") || model.contains("o1") || model.contains("deepseek-reasoner")) {
             }
         }
