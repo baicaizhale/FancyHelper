@@ -50,19 +50,38 @@ public final class ToolRegistry {
     }
 
     /**
+     * 工具声明格式。
+     * <ul>
+     *   <li>{@link #CHAT_COMPLETIONS}：OpenAI chat/completions，{"type":"function","function":{name,description,parameters}}</li>
+     *   <li>{@link #RESPONSES}：OpenAI Responses API，{"type":"function",name,description,parameters}（function 扁平展开）</li>
+     *   <li>{@link #ANTHROPIC}：Anthropic Messages，{name,description,input_schema}</li>
+     * </ul>
+     */
+    public enum ToolFormat {
+        CHAT_COMPLETIONS, RESPONSES, ANTHROPIC
+    }
+
+    /**
      * 组装 OpenAI chat/completions 格式的 tools 数组。
      * 门控镜像 PromptManager.getBaseSystemPrompt 中的 [File Tools]/[MCP External Tools]/[Plan] 逻辑。
      */
     public static JsonArray buildToolsArray(FancyHelper plugin, org.bukkit.entity.Player player, DialogueSession session) {
-        return buildToolsArray(plugin, player, session, false);
+        return buildToolsArray(plugin, player, session, ToolFormat.CHAT_COMPLETIONS);
     }
 
     /**
-     * 组装 tools 数组。
+     * 组装 tools 数组（boolean 兼容重载）。
      *
      * @param responsesFormat true 时输出 Responses API 格式（扁平 name/description/parameters，无 function 包裹层）
      */
     public static JsonArray buildToolsArray(FancyHelper plugin, org.bukkit.entity.Player player, DialogueSession session, boolean responsesFormat) {
+        return buildToolsArray(plugin, player, session, responsesFormat ? ToolFormat.RESPONSES : ToolFormat.CHAT_COMPLETIONS);
+    }
+
+    /**
+     * 组装指定协议格式的 tools 数组。
+     */
+    public static JsonArray buildToolsArray(FancyHelper plugin, org.bukkit.entity.Player player, DialogueSession session, ToolFormat format) {
         JsonArray tools = new JsonArray();
         ConfigManager cfg = plugin.getConfigManager();
         boolean readEnabled = cfg.isPlayerToolEnabled(player, "read");
@@ -70,20 +89,20 @@ public final class ToolRegistry {
         boolean mcpEnabled = cfg.isMcpClientEnabled();
         boolean planMode = session != null && session.getMode() == DialogueSession.Mode.PLAN;
 
-        addTool(tools, "search", responsesFormat, "Web search (Wiki first). Add 'widely' to force a broad web search.",
+        addTool(tools, "search", format, "Web search (Wiki first). Add 'widely' to force a broad web search.",
                 obj("query", str("string", "Search keyword")));
-        addTool(tools, "skill", responsesFormat, "Load/manage Skill knowledge modules. Check the Available Skills list before calling.",
+        addTool(tools, "skill", format, "Load/manage Skill knowledge modules. Check the Available Skills list before calling.",
                 obj("id", str("string", "Skill ID"),
                         "action", str("string", "Subcommand: load / list / read, default load"),
                         "file", str("string", "File name to read with the read subcommand")));
-        addTool(tools, "unloadskill", responsesFormat, "Unload a loaded Skill to free up context space.",
+        addTool(tools, "unloadskill", format, "Unload a loaded Skill to free up context space.",
                 obj("id", str("string", "Skill ID")));
-        addTool(tools, "ask", responsesFormat, "Show the player options to choose from. Ask only one question at a time. Parameters are JSON: question (required), header (<=12 chars), options (2-4 items, each with label and description), otherLabel (optional free-text input).",
+        addTool(tools, "ask", format, "Show the player options to choose from. Ask only one question at a time. Parameters are JSON: question (required), header (<=12 chars), options (2-4 items, each with label and description), otherLabel (optional free-text input).",
                 obj("question", str("string", "Question text, required"),
                         "header", str("string", "Header, <=12 chars"),
                         "options", arr("Options array, 2-4 items, each with label and description", "object"),
                         "otherLabel", str("string", "Optional free-text input label")));
-        addTool(tools, "webfetch", responsesFormat, "Fetch and parse web page content. Pass the target URL via the url parameter.",
+        addTool(tools, "webfetch", format, "Fetch and parse web page content. Pass the target URL via the url parameter.",
                 obj("url", str("string", "URL to fetch, e.g. https://example.com")));
 
         // 注意：force 键刻意不进 schema。它是命令被拦截（NORMAL/SMART 风险确认）后的二次尝试逃生通道，
@@ -92,64 +111,64 @@ public final class ToolRegistry {
         // 用户明确要求的操作（即使危险）不带 confirm，超出用户要求/不可逆/影响全服或他人的操作才带。
         // NORMAL（一律确认）/YOLO（风险词表）的确认由固定规则驱动，模型说了不算，不暴露这两个键。
         if (session != null && session.getMode() == DialogueSession.Mode.SMART) {
-            addTool(tools, "run", responsesFormat, "Execute a single Minecraft in-game command. Never chain multiple commands with && or ;. Do not include | characters in the parameter.",
+            addTool(tools, "run", format, "Execute a single Minecraft in-game command. Never chain multiple commands with && or ;. Do not include | characters in the parameter.",
                     obj("command", str("string", "The single command to execute"),
                             "confirm", str("boolean", "Set true to ask the player for confirmation before executing. Judge from the conversation: the user explicitly requested this exact action -> omit it or false, even if it looks dangerous (e.g. 'place TNT at my feet'); the action exceeds what the user asked, or is destructive / irreversible / affects the whole server or other players (stop server, delete data, change others' permissions) -> true. Ask via this flag instead of the ask tool; use ask only to clarify missing information."),
                             "confirm_reason", str("string", "Short reason shown to the player when confirm is true")));
         } else {
-            addTool(tools, "run", responsesFormat, "Execute a single Minecraft in-game command. Never chain multiple commands with && or ;. Do not include | characters in the parameter.",
+            addTool(tools, "run", format, "Execute a single Minecraft in-game command. Never chain multiple commands with && or ;. Do not include | characters in the parameter.",
                     obj("command", str("string", "The single command to execute")));
         }
-        addTool(tools, "end", responsesFormat, "Mark the task as complete. Call only after replying to the player with a summary. Never call alone.", new JsonObject());
-        addTool(tools, "exit", responsesFormat, "Call when the player asks to exit FancyHelper.", new JsonObject());
+        addTool(tools, "end", format, "Mark the task as complete. Call only after replying to the player with a summary. Never call alone.", new JsonObject());
+        addTool(tools, "exit", format, "Call when the player asks to exit FancyHelper.", new JsonObject());
         if (planMode) {
-            addTool(tools, "start", responsesFormat, "End Plan Mode and choose an execution mode to start.", new JsonObject());
+            addTool(tools, "start", format, "End Plan Mode and choose an execution mode to start.", new JsonObject());
         }
 
         if (readEnabled) {
-            addTool(tools, "list", responsesFormat, "List directory contents. Result is not visible to the player.",
+            addTool(tools, "list", format, "List directory contents. Result is not visible to the player.",
                     obj("path", str("string", "Directory path")));
-            addTool(tools, "read", responsesFormat, "Read a file (with line numbers). Line numbers are used to precisely locate #edit later. Result is not visible to the player.",
+            addTool(tools, "read", format, "Read a file (with line numbers). Line numbers are used to precisely locate #edit later. Result is not visible to the player.",
                     obj("path", str("string", "File path"),
                             "range", str("string", "Line range, e.g. 1-50; omit to read the whole file")));
         }
         if (writeEnabled) {
-            addTool(tools, "edit", responsesFormat, "Edit a file by matching original text. #read first, then #edit. Parameters are sent as structured JSON, no delimiter escaping needed. Format: path + original + replacement, optional range (10-10 or auto).",
+            addTool(tools, "edit", format, "Edit a file by matching original text. #read first, then #edit. Parameters are sent as structured JSON, no delimiter escaping needed. Format: path + original + replacement, optional range (10-10 or auto).",
                     obj("path", str("string", "File path"),
                             "range", str("string", "Line range 10-10 or auto; omit to auto-search"),
                             "original", str("string", "Original text to match"),
                             "replacement", str("string", "Replacement text")));
-            addTool(tools, "write", responsesFormat, "Overwrite a file completely. Parameters are sent as structured JSON, use \\n for newlines. For existing files, #read the file first in the same session.",
+            addTool(tools, "write", format, "Overwrite a file completely. Parameters are sent as structured JSON, use \\n for newlines. For existing files, #read the file first in the same session.",
                     obj("path", str("string", "File path"),
                             "content", str("string", "New file content, use \\n for newlines")));
         }
 
-        addTool(tools, "remember", responsesFormat, "Save a permanent player preference (<=50 chars, avoid first/second-person wording like I/you/please). Do not include | characters in the content.",
+        addTool(tools, "remember", format, "Save a permanent player preference (<=50 chars, avoid first/second-person wording like I/you/please). Do not include | characters in the content.",
                 obj("content", str("string", "Memory content"),
                         "category", str("string", "Category, default general")));
-        addTool(tools, "forget", responsesFormat, "Delete one or all player memories.",
+        addTool(tools, "forget", format, "Delete one or all player memories.",
                 obj("index", str("string", "Index number or all")));
-        addTool(tools, "edit_memory", responsesFormat, "Update one player memory. Do not include | characters in the content.",
+        addTool(tools, "edit_memory", format, "Update one player memory. Do not include | characters in the content.",
                 obj("index", str("number", "Memory index"),
                         "content", str("string", "New content"),
                         "category", str("string", "Category, default general")));
 
-        addTool(tools, "remember_global", responsesFormat, "Save a server-level rule/fact (admin only, affects all players, <=100 chars). Do not include | characters in the parameter.",
+        addTool(tools, "remember_global", format, "Save a server-level rule/fact (admin only, affects all players, <=100 chars). Do not include | characters in the parameter.",
                 obj("content", str("string", "Memory content"),
                         "category", str("string", "Category, default rule")));
-        addTool(tools, "forget_global", responsesFormat, "Delete one or all server memories (admin only).",
+        addTool(tools, "forget_global", format, "Delete one or all server memories (admin only).",
                 obj("index", str("string", "Index number or all")));
-        addTool(tools, "edit_global", responsesFormat, "Update one server memory (admin only). Do not include | characters in the content.",
+        addTool(tools, "edit_global", format, "Update one server memory (admin only). Do not include | characters in the content.",
                 obj("index", str("number", "Memory index"),
                         "content", str("string", "New content"),
                         "category", str("string", "Category, default rule")));
 
-        addTool(tools, "todo", responsesFormat, "Create/update the task list (full replacement). todos is an array; each item has id (required), task (required), status, description, priority. Only one item can be in_progress at a time.",
+        addTool(tools, "todo", format, "Create/update the task list (full replacement). todos is an array; each item has id (required), task (required), status, description, priority. Only one item can be in_progress at a time.",
                 obj("todos", arr("Task array", "object")));
 
         if (mcpEnabled) {
-            addTool(tools, "mcp_tools", responsesFormat, "List all MCP external tools and their enabled status.", new JsonObject());
-            addTool(tools, "mcp", responsesFormat, "Call an external MCP tool. Call mcp_tools first to see available tools and their status.",
+            addTool(tools, "mcp_tools", format, "List all MCP external tools and their enabled status.", new JsonObject());
+            addTool(tools, "mcp", format, "Call an external MCP tool. Call mcp_tools first to see available tools and their status.",
                     obj("server", str("string", "MCP server name"),
                             "tool", str("string", "MCP tool name"),
                             // arguments 是 object 类型的参数：这里必须是字面量 "object"，
@@ -161,26 +180,38 @@ public final class ToolRegistry {
         return tools;
     }
 
-    private static void addTool(JsonArray tools, String name, boolean responsesFormat,
+    private static void addTool(JsonArray tools, String name, ToolFormat format,
                                 String description, JsonObject parameters) {
         JsonObject fn = new JsonObject();
         fn.addProperty("name", name);
         fn.addProperty("description", description);
         // OpenAI function-calling 要求 parameters 是 JSON Schema，最外层必须为 object 类型。
         // 调用处传入的 parameters 是 properties 内容，这里统一包一层 {"type":"object","properties":{...}}。
+        // Anthropic 的 input_schema 同样是 JSON Schema，复用同一份 schema 结构。
         JsonObject schema = new JsonObject();
         schema.addProperty("type", "object");
         schema.add("properties", parameters == null ? new JsonObject() : parameters);
         fn.add("parameters", schema);
         JsonObject tool = new JsonObject();
-        tool.addProperty("type", "function");
-        if (responsesFormat) {
-            // Responses API：function 字段扁平展开
-            for (String key : fn.keySet()) {
-                tool.add(key, fn.get(key));
+        switch (format) {
+            case RESPONSES -> {
+                // Responses API：function 字段扁平展开（保留 type:"function" 外壳）
+                tool.addProperty("type", "function");
+                for (String key : fn.keySet()) {
+                    tool.add(key, fn.get(key));
+                }
             }
-        } else {
-            tool.add("function", fn);
+            case ANTHROPIC -> {
+                // Anthropic Messages：无 type 外壳，parameters 更名 input_schema
+                tool.addProperty("name", name);
+                tool.addProperty("description", description);
+                tool.add("input_schema", schema);
+            }
+            default -> {
+                // OpenAI chat/completions：function 包裹层
+                tool.addProperty("type", "function");
+                tool.add("function", fn);
+            }
         }
         tools.add(tool);
     }
