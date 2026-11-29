@@ -610,16 +610,151 @@ public class StreamingHandler {
             //   data: {"type":"response.output_text.done","data":{"text":"text"}}
             //   event: response.reasoning.delta
             //   data: {"type":"response.reasoning.delta","data":{"delta":"thinking"}}
+            // OpenAI 官方 Responses 为顶层扁平 payload（{"type":"...","delta":"text"}，无 data 嵌套层），
+            // 各分支统一「嵌套 data 优先、顶层兜底」兼容两种形态。
             if (json.has("type") && !json.get("type").isJsonNull()) {
                 String type = json.get("type").getAsString();
+                // OpenAI 官方 reasoning 增量：response.reasoning_summary_text.delta / response.reasoning_text.delta
+                if ("response.reasoning_summary_text.delta".equals(type) || "response.reasoning_text.delta".equals(type)) {
+                    hasReasoningInChunk = true;
+                    String rc = json.has("delta") && !json.get("delta").isJsonNull()
+                            ? json.get("delta").getAsString() : "";
+                    if (!rc.isEmpty()) {
+                        if (reasoningStartTime == -1) {
+                            reasoningStartTime = System.currentTimeMillis();
+                        }
+                        thoughtContent.append(rc);
+                        if (onReasoningCallback != null) {
+                            try { onReasoningCallback.accept(rc); } catch (Exception ignored) {}
+                        }
+                    }
+                    return null;
+                }
+                // OpenAI 官方 / CF：流结束事件，usage 在 response 对象内（input_tokens/output_tokens）
+                if ("response.completed".equals(type) || "response.incomplete".equals(type)) {
+                    hasControlData = true;
+                    if (json.has("response") && json.get("response").isJsonObject()) {
+                        JsonObject resp = json.getAsJsonObject("response");
+                        if (resp.has("usage") && resp.get("usage").isJsonObject()) {
+                            JsonObject usage = resp.getAsJsonObject("usage");
+                            long pt = usage.has("input_tokens") ? usage.get("input_tokens").getAsLong()
+                                    : (usage.has("prompt_tokens") ? usage.get("prompt_tokens").getAsLong() : 0);
+                            long ct = usage.has("output_tokens") ? usage.get("output_tokens").getAsLong()
+                                    : (usage.has("completion_tokens") ? usage.get("completion_tokens").getAsLong() : 0);
+                            if (pt > 0 || ct > 0) {
+                                pendingUsageInput = pt;
+                                pendingUsageOutput = ct;
+                                usageSeen = true;
+                            }
+                        }
+                    }
+                    return null;
+                }
+                // OpenAI 官方错误事件：标记控制数据避免刷"无法提取"调试日志
+                if ("error".equals(type) || "response.failed".equals(type)) {
+                    hasControlData = true;
+                    return null;
+                }
                 // 捕获思考模型的 reasoning 事件
                 if (type.startsWith("response.reasoning.")) {
                     hasReasoningInChunk = true;
-                    if (json.has("data") && json.get("data").isJsonObject()) {
-                        JsonObject innerData = json.getAsJsonObject("data");
-                        if (type.endsWith(".delta") && innerData.has("delta") && !innerData.get("delta").isJsonNull()) {
-                            String rc = innerData.get("delta").getAsString();
+                    JsonObject innerData = json.has("data") && json.get("data").isJsonObject()
+                            ? json.getAsJsonObject("data") : json;
+                    if (type.endsWith(".delta") && innerData.has("delta") && !innerData.get("delta").isJsonNull()) {
+                        String rc = innerData.get("delta").getAsString();
+                        if (!rc.isEmpty()) {
+                            if (reasoningStartTime == -1) {
+                                reasoningStartTime = System.currentTimeMillis();
+                            }
+                            thoughtContent.append(rc);
+                            if (onReasoningCallback != null) {
+                                try { onReasoningCallback.accept(rc); } catch (Exception ignored) {}
+                            }
+                        }
+                    }
+                    return null;
+                }
+                if (type.startsWith("response.output_text.")) {
+                    JsonObject innerData = json.has("data") && json.get("data").isJsonObject()
+                            ? json.getAsJsonObject("data") : json;
+                    // delta 事件: data.delta 或顶层 delta
+                    if (type.endsWith(".delta") && innerData.has("delta") && !innerData.get("delta").isJsonNull()) {
+                        // 首次从 reasoning 切换到 content，标记思考结束
+                        if (!reasoningCompleteFired && !reasoningJustCompleted && reasoningStartTime != -1 && thoughtContent.length() > 0) {
+                            reasoningJustCompleted = true;
+                        }
+                        return innerData.get("delta").getAsString();
+                    }
+                    // done 事件: data.text 或顶层 text
+                    if (type.endsWith(".done") && innerData.has("text") && !innerData.get("text").isJsonNull()) {
+                        return innerData.get("text").getAsString();
+                    }
+                }
+                // 原生函数调用：CF 为嵌套 data.item，OpenAI 官方为顶层 item
+                if ("response.output_item.added".equals(type)) {
+                    hasControlData = true; // 控制事件，由下方逻辑消费，不是"无法提取"的异常
+                    JsonObject innerData = json.has("data") && json.get("data").isJsonObject()
+                            ? json.getAsJsonObject("data") : json;
+                    JsonObject item = innerData.has("item") && innerData.get("item").isJsonObject()
+                            ? innerData.getAsJsonObject("item") : null;
+                    if (item != null && item.has("type") && "function_call".equals(item.get("type").getAsString())) {
+                        String name = item.has("name") && !item.get("name").isJsonNull() ? item.get("name").getAsString() : null;
+                        String callId = item.has("call_id") && !item.get("call_id").isJsonNull() ? item.get("call_id").getAsString() : null;
+                        String args = item.has("arguments") && !item.get("arguments").isJsonNull() ? item.get("arguments").getAsString() : "";
+                        // 统一按 output_index 归并（官方事件必带），缺失时退回当前容量，保证与 args delta 分支 key 一致
+                        int outIdx = innerData.has("output_index") && !innerData.get("output_index").isJsonNull()
+                                ? innerData.get("output_index").getAsInt() : nativeToolAccum.size();
+                        String key = "idx_" + outIdx;
+                        ToolCallAccum existing = nativeToolAccum.get(key);
+                        if (existing == null) {
+                            nativeToolAccum.put(key, new ToolCallAccum(outIdx, callId, name, new StringBuilder(args)));
+                        } else {
+                            // 同一 output_index 重复 added：补齐缺失字段，参数增量继续追加
+                            if (existing.name() == null && name != null) {
+                                nativeToolAccum.put(key, new ToolCallAccum(outIdx, callId, name, existing.arguments()));
+                            }
+                        }
+                    }
+                    return null;
+                }
+                if ("response.function_call_arguments.delta".equals(type)) {
+                    hasControlData = true; // 工具调用参数增量，由下方逻辑消费
+                    JsonObject innerData = json.has("data") && json.get("data").isJsonObject()
+                            ? json.getAsJsonObject("data") : json;
+                    if (innerData.has("delta") && !innerData.get("delta").isJsonNull()) {
+                        String frag = innerData.get("delta").getAsString();
+                        // 按 output_index 归并到对应 call（通常只有一个并行 call），key 与 added 分支一致
+                        int outIdx = innerData.has("output_index") && !innerData.get("output_index").isJsonNull()
+                                ? innerData.get("output_index").getAsInt() : 0;
+                        String key = "idx_" + outIdx;
+                        if (nativeToolAccum.containsKey(key)) {
+                            nativeToolAccum.get(key).arguments().append(frag);
+                        } else {
+                            nativeToolAccum.put(key, new ToolCallAccum(outIdx, null, null, new StringBuilder(frag)));
+                        }
+                    }
+                    return null;
+                }
+
+                // 3. Anthropic Messages SSE 事件（与 response.* 无前缀冲突）
+                //   message_start / content_block_start / content_block_delta / content_block_stop
+                //   / message_delta / message_stop / ping
+                if ("content_block_delta".equals(type)) {
+                    if (json.has("delta") && json.get("delta").isJsonObject()) {
+                        JsonObject delta = json.getAsJsonObject("delta");
+                        String deltaType = delta.has("type") && !delta.get("type").isJsonNull()
+                                ? delta.get("type").getAsString() : "";
+                        if ("text_delta".equals(deltaType) && delta.has("text") && !delta.get("text").isJsonNull()) {
+                            // 首次从 thinking 切换到正文，标记思考结束
+                            if (!reasoningCompleteFired && !reasoningJustCompleted && reasoningStartTime != -1 && thoughtContent.length() > 0) {
+                                reasoningJustCompleted = true;
+                            }
+                            return delta.get("text").getAsString();
+                        }
+                        if ("thinking_delta".equals(deltaType) && delta.has("thinking") && !delta.get("thinking").isJsonNull()) {
+                            String rc = delta.get("thinking").getAsString();
                             if (!rc.isEmpty()) {
+                                hasReasoningInChunk = true;
                                 if (reasoningStartTime == -1) {
                                     reasoningStartTime = System.currentTimeMillis();
                                 }
@@ -628,61 +763,73 @@ public class StreamingHandler {
                                     try { onReasoningCallback.accept(rc); } catch (Exception ignored) {}
                                 }
                             }
+                            return null;
                         }
-                    }
-                    return null;
-                }
-                if (type.startsWith("response.output_text.")) {
-                    if (json.has("data") && json.get("data").isJsonObject()) {
-                        JsonObject innerData = json.getAsJsonObject("data");
-                        // delta 事件: type="response.output_text.delta", data.delta="text"
-                        if (type.endsWith(".delta") && innerData.has("delta") && !innerData.get("delta").isJsonNull()) {
-                            // 首次从 reasoning 切换到 content，标记思考结束
-                            if (!reasoningCompleteFired && !reasoningJustCompleted && reasoningStartTime != -1 && thoughtContent.length() > 0) {
-                                reasoningJustCompleted = true;
-                            }
-                            return innerData.get("delta").getAsString();
-                        }
-                        // done 事件: type="response.output_text.done", data.text="text"
-                        if (type.endsWith(".done") && innerData.has("text") && !innerData.get("text").isJsonNull()) {
-                            return innerData.get("text").getAsString();
-                        }
-                    }
-                }
-                // 原生函数调用（防御性）：gpt-oss 当前走非流式，此分支为未来流式 Responses 预留
-                if ("response.output_item.added".equals(type)) {
-                    hasControlData = true; // 控制事件，由下方逻辑消费，不是"无法提取"的异常
-                    if (json.has("data") && json.get("data").isJsonObject()) {
-                        JsonObject innerData = json.getAsJsonObject("data");
-                        JsonObject item = innerData.has("item") && innerData.get("item").isJsonObject()
-                                ? innerData.getAsJsonObject("item") : null;
-                        if (item != null && item.has("type") && "function_call".equals(item.get("type").getAsString())) {
-                            String name = item.has("name") && !item.get("name").isJsonNull() ? item.get("name").getAsString() : null;
-                            String callId = item.has("call_id") && !item.get("call_id").isJsonNull() ? item.get("call_id").getAsString() : null;
-                            String args = item.has("arguments") && !item.get("arguments").isJsonNull() ? item.get("arguments").getAsString() : "";
-                            int idx = nativeToolAccum.size();
-                            nativeToolAccum.put("idx_" + idx, new ToolCallAccum(idx, callId, name, new StringBuilder(args)));
-                        }
-                    }
-                    return null;
-                }
-                if ("response.function_call_arguments.delta".equals(type)) {
-                    hasControlData = true; // 工具调用参数增量，由下方逻辑消费
-                    if (json.has("data") && json.get("data").isJsonObject()) {
-                        JsonObject innerData = json.getAsJsonObject("data");
-                        if (innerData.has("delta") && !innerData.get("delta").isJsonNull()) {
-                            String frag = innerData.get("delta").getAsString();
-                            // 按 output_index 归并到对应 call（通常只有一个并行 call），key 与 added 分支一致
-                            int outIdx = innerData.has("output_index") && !innerData.get("output_index").isJsonNull()
-                                    ? innerData.get("output_index").getAsInt() : 0;
-                            String key = "idx_" + outIdx;
+                        if ("input_json_delta".equals(deltaType) && delta.has("partial_json") && !delta.get("partial_json").isJsonNull()) {
+                            hasControlData = true;
+                            String frag = delta.get("partial_json").getAsString();
+                            // 按 content_block_index 归并到对应 tool_use，key 与 content_block_start 分支一致
+                            int blockIdx = json.has("index") && !json.get("index").isJsonNull()
+                                    ? json.get("index").getAsInt() : 0;
+                            String key = "idx_" + blockIdx;
                             if (nativeToolAccum.containsKey(key)) {
                                 nativeToolAccum.get(key).arguments().append(frag);
                             } else {
-                                nativeToolAccum.put(key, new ToolCallAccum(outIdx, null, null, new StringBuilder(frag)));
+                                nativeToolAccum.put(key, new ToolCallAccum(blockIdx, null, null, new StringBuilder(frag)));
+                            }
+                            return null;
+                        }
+                    }
+                    return null;
+                }
+                if ("content_block_start".equals(type)) {
+                    hasControlData = true;
+                    if (json.has("content_block") && json.get("content_block").isJsonObject()) {
+                        JsonObject block = json.getAsJsonObject("content_block");
+                        if (block.has("type") && "tool_use".equals(block.get("type").getAsString())) {
+                            String name = block.has("name") && !block.get("name").isJsonNull() ? block.get("name").getAsString() : null;
+                            String callId = block.has("id") && !block.get("id").isJsonNull() ? block.get("id").getAsString() : null;
+                            int blockIdx = json.has("index") && !json.get("index").isJsonNull()
+                                    ? json.get("index").getAsInt() : nativeToolAccum.size();
+                            String key = "idx_" + blockIdx;
+                            ToolCallAccum existing = nativeToolAccum.get(key);
+                            if (existing == null) {
+                                nativeToolAccum.put(key, new ToolCallAccum(blockIdx, callId, name, new StringBuilder()));
+                            } else if (existing.name() == null && name != null) {
+                                // 先收到 input_json_delta 后补 start：补齐 id/name，保留已累积参数
+                                nativeToolAccum.put(key, new ToolCallAccum(blockIdx, callId, name, existing.arguments()));
                             }
                         }
                     }
+                    return null;
+                }
+                if ("message_start".equals(type)) {
+                    hasControlData = true;
+                    if (json.has("message") && json.get("message").isJsonObject()) {
+                        JsonObject message = json.getAsJsonObject("message");
+                        if (message.has("usage") && message.get("usage").isJsonObject()) {
+                            JsonObject usage = message.getAsJsonObject("usage");
+                            if (usage.has("input_tokens") && !usage.get("input_tokens").isJsonNull()) {
+                                pendingUsageInput = usage.get("input_tokens").getAsLong();
+                                usageSeen = true;
+                            }
+                        }
+                    }
+                    return null;
+                }
+                if ("message_delta".equals(type)) {
+                    hasControlData = true;
+                    if (json.has("usage") && json.get("usage").isJsonObject()) {
+                        JsonObject usage = json.getAsJsonObject("usage");
+                        if (usage.has("output_tokens") && !usage.get("output_tokens").isJsonNull()) {
+                            pendingUsageOutput = usage.get("output_tokens").getAsLong();
+                            usageSeen = true;
+                        }
+                    }
+                    return null;
+                }
+                if ("message_stop".equals(type) || "content_block_stop".equals(type) || "ping".equals(type)) {
+                    hasControlData = true;
                     return null;
                 }
             }
