@@ -93,13 +93,17 @@ FancyHelper 就是来解决这个问题的。装好之后，你在游戏里直�
 2. 注册完成后拿到 API Key，游戏里输入 `/cli bind <API Key>`
 3. 绑定成功即可开始对话
 
-**想用自己的 API Key（BYOK）：** 把 `config.yml` 里的 `provider.ai` 改成 `openai` 或 `cloudflare`，填好对应的 `api_key` / `cf_key`。
+**想用自己的 API Key（BYOK）：** 把 `config.yml` 里的 `provider.ai` 改成 `openai`、`deepseek`、`anthropic` 或 `cloudflare`，填好对应的 `api_key` / `cf_key`。
 
 **CloudFlare Workers AI 配置：**
 教程详见 [![blog](https://img.shields.io/badge/创建Cloudflare的AI访问密钥-Blog-blue)](https://blog.baicaizhale.top/post/create-cf-key-for-fhai)
 
 **OpenAI 兼容 API（DeepSeek、OpenAI 等）：**
 教程详见 [![blog](https://img.shields.io/badge/OpenAI兼容端点配置指南-Blog-blue)](https://blog.baicaizhale.top/post/openai-compatible-providers)
+
+**Anthropic 协议端点（Claude 官方 / 兼容网关）：** `config.yml` 里把 `provider.ai` 改成 `anthropic`，填好 `anthropic.api_url`（官方为 `https://api.anthropic.com`，也支持任意 Anthropic 协议中转网关）、`anthropic.api_key`、`anthropic.model`。`anthropic.max_tokens` 为单次响应上限（默认 8192），协议必填字段，无需改动。
+
+**OpenAI Responses 协议：** `openai` 段新增 `protocol` 配置项，`chat-completions`（默认）走传统 Chat Completions 端点，`responses` 走 OpenAI Responses API（`/v1/responses`）。删除该行或填错值一律按 `chat-completions` 处理，旧配置无需任何改动。`api_url` 支持只写基础地址（自动补全端点路径），从旧端点地址切换时 `/chat/completions` 会自动替换为 `/responses`。
 
 **MCP 工具服务器：**
 教程详见 [![blog](https://img.shields.io/badge/MCP%20配置指南-Blog-blue)](https://blog.baicaizhale.top/post/mcp-config)

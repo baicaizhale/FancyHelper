@@ -24,7 +24,7 @@ FancyHelper is here to solve this problem. Once installed, you can talk directly
 
 - **Chat-based Management** — Type `/cli` to enter conversation mode. Manage your server as if you're chatting with a human co-admin.
 - **Setup Wizard** — The first `/cli` opens a card-based wizard: pick your language, AI provider, search and web fetch step by step. It saves your answers as you go and drops you straight into chat when it's done (rerun anytime with `/fancy init`).
-- **AI Command Generation** — Defaults to FancyConsole (keyless AI relay). Also supports OpenAI-compatible endpoints such as OpenAI, DeepSeek, and CloudFlare Workers AI (BYOK).
+- **AI Command Generation** — Defaults to FancyConsole (keyless AI relay). Also supports OpenAI-compatible endpoints, Anthropic-protocol endpoints (Claude), and CloudFlare Workers AI (BYOK).
 - **Four Conversation Modes** — **Normal**: every command needs confirmation. **YOLO**: after agreeing to the terms, most commands run automatically, though high-risk ones like `op`, `ban`, and `stop` still ask. **SMART**: the AI decides from context whether to ask you first; actions you explicitly request run directly. **Plan**: plan first, then execute — great for complex tasks.
 - **Pre-execution Confirmation** — In Normal mode, AI-generated commands require manual confirmation (`y`/`n`) to prevent accidents.
 - **Real-time Status Bar** — The Action Bar displays what the AI is doing (Thinking / Executing / Waiting for confirmation), with streaming output word by word.
@@ -92,13 +92,17 @@ Prefer the old manual flow?
 2. After registering, get your API Key and bind it in-game: `/cli bind <API Key>`.
 3. Once bound, you can start chatting.
 
-**Bring Your Own Key (BYOK):** Set `provider.ai` to `openai` or `cloudflare` in `config.yml`, then fill in the corresponding `api_key` / `cf_key`.
+**Bring Your Own Key (BYOK):** Set `provider.ai` to `openai`, `deepseek`, `anthropic`, or `cloudflare` in `config.yml`, then fill in the corresponding `api_key` / `cf_key`.
 
 **CloudFlare Workers AI:**
 Tutorial: [![blog](https://img.shields.io/badge/CF%20Key%20Setup%20Guide-Blog-blue)](https://blog.baicaizhale.top/post/create-cf-key-for-fhai)
 
 **OpenAI Compatible API (DeepSeek, OpenAI, etc.):**
 Tutorial: [![blog](https://img.shields.io/badge/OpenAI%20Compatible%20Providers-Blog-blue)](https://blog.baicaizhale.top/post/openai-compatible-providers)
+
+**Anthropic-protocol endpoints (official Claude API or any compatible gateway):** set `provider.ai` to `anthropic` and fill in `anthropic.api_url` / `anthropic.api_key` / `anthropic.model`.
+
+**OpenAI Responses protocol:** the `openai` section now accepts `protocol: chat-completions` (default) or `protocol: responses`. Missing or invalid values always fall back to `chat-completions`, so old configs need no changes.
 
 **MCP Tool Servers:**
 Tutorial: [![blog](https://img.shields.io/badge/MCP%20Setup%20Guide-Blog-blue)](https://blog.baicaizhale.top/post/mcp-config)
