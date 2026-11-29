@@ -80,7 +80,7 @@ settings:
 
 # 提供商选择
 provider:
-  # AI: deepseek | fancy | openai | cloudflare
+  # AI: deepseek | fancy | openai | cloudflare | anthropic
   ai: fancy
   # 搜索: fancy-tavily | tavily | metaso | deepseek
   search: fancy-tavily
@@ -111,12 +111,28 @@ cloudflare:
 # 理论上支持所有兼容 OpenAI Chat Completions API 的服务商；注意当原生函数调用开启时，模型必须支持函数调用
 # 详细配置指南见：https://blog.baicaizhale.top/post/openai-compatible-providers
 openai:
-  # API 地址，各服务商地址不同
+  # 请求协议: chat-completions（默认，OpenAI Chat Completions）| responses（OpenAI Responses API）
+  # 删除此行或填其他值均按 chat-completions 处理（旧配置兼容）
+  protocol: chat-completions
+  # API 地址，各服务商地址不同；protocol 为 responses 时填写 Responses 端点（如 https://api.openai.com/v1/responses），
+  # 也可以只填基础地址，会自动补全端点路径
   api_url: https://api.deepseek.com/chat/completions
   # API 密钥
   api_key: sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxx
   # 模型名称
   model: deepseek-flash
+
+# Anthropic Messages 协议配置（provider.ai 为 anthropic 时使用）
+# 支持 Claude 官方 API 及任意兼容 Anthropic 协议的网关（中转站）
+anthropic:
+  # API 地址，官方为 https://api.anthropic.com；也支持只填基础地址或带 /v1 的地址，会自动补全端点路径
+  api_url: https://api.anthropic.com
+  # API 密钥
+  api_key: sk-ant-xxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  # 模型名称
+  model: claude-sonnet-4-5
+  # 单次响应最大 token 数（Anthropic 协议必填字段）
+  max_tokens: 8192
 
 # DeepSeek API 配置
 # 我们非常推荐使用DeepSeek，并已有大量针对性优化

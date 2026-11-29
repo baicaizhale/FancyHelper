@@ -532,6 +532,73 @@ public class ConfigManager {
     }
 
     /**
+     * 是否使用 Anthropic Messages 协议作为 AI 提供商
+     */
+    public boolean isAnthropicAi() {
+        return "anthropic".equalsIgnoreCase(getProvider());
+    }
+
+    /**
+     * 获取 Anthropic API 地址（官方或任意 Anthropic 协议兼容网关）
+     * @return 基础地址，端点路径由 LLMClient 自动补全
+     */
+    public String getAnthropicApiUrl() {
+        return config.getString("anthropic.api_url", "https://api.anthropic.com");
+    }
+
+    /**
+     * 获取 Anthropic API 密钥
+     * @return Anthropic API 密钥
+     */
+    public String getAnthropicApiKey() {
+        return config.getString("anthropic.api_key", "");
+    }
+
+    /**
+     * 获取 Anthropic 模型名称
+     * @return 模型名称
+     */
+    public String getAnthropicModel() {
+        return config.getString("anthropic.model", "claude-sonnet-4-5");
+    }
+
+    /**
+     * 获取 Anthropic 单次响应最大 token 数（协议必填字段）。
+     * 钳制到 1024..65536，避免配置为 0/负数或超出常见模型上限时被上游直接拒绝。
+     */
+    public int getAnthropicMaxTokens() {
+        return Math.max(1024, Math.min(65536, config.getInt("anthropic.max_tokens", 8192)));
+    }
+
+    /**
+     * 通用 OpenAI 兼容端点是否使用 Responses 协议
+     */
+    public boolean isOpenAiResponsesProtocol() {
+        return "responses".equalsIgnoreCase(getOpenAiProtocol());
+    }
+
+    /**
+     * 获取通用 OpenAI 兼容端点使用的协议。
+     * <ul>
+     *   <li>{@code chat-completions}：OpenAI Chat Completions（默认，旧配置缺省值，行为与旧版一致）</li>
+     *   <li>{@code responses}：OpenAI Responses API（/v1/responses）</li>
+     * </ul>
+     * 配置缺失或取值非法时一律回退 chat-completions 并告警，保证旧配置零影响。
+     */
+    public String getOpenAiProtocol() {
+        String protocol = config.getString("openai.protocol", "");
+        if (protocol == null || protocol.trim().isEmpty()) {
+            return "chat-completions";
+        }
+        String normalized = protocol.trim().toLowerCase();
+        if ("chat-completions".equals(normalized) || "responses".equals(normalized)) {
+            return normalized;
+        }
+        plugin.getLogger().warning("[配置] openai.protocol 取值非法: " + protocol + "（仅支持 chat-completions | responses），已回退 chat-completions");
+        return "chat-completions";
+    }
+
+    /**
      * 获取 Jina Reader 代理地址
      * @return 代理地址（留空则使用默认公共代理）
      */
