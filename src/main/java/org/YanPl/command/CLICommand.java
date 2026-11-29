@@ -464,6 +464,10 @@ public class CLICommand implements CommandExecutor, TabCompleter {
             String key = plugin.getConfigManager().getDeepSeekApiKey();
             if (key != null && !key.isEmpty() && !key.startsWith("sk-xxxx")) return true;
         }
+        if ("anthropic".equals(provider)) {
+            String key = plugin.getConfigManager().getAnthropicApiKey();
+            if (key != null && !key.isEmpty() && !key.startsWith("sk-ant-xxxx")) return true;
+        }
         if ("openai".equals(provider)) {
             String key = plugin.getConfigManager().getOpenAiApiKey();
             if (key != null && !key.isEmpty() && !"your-openai-api-key".equals(key)) return true;

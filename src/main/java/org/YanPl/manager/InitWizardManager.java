@@ -41,6 +41,7 @@ public class InitWizardManager {
 
     private static final String CF_GUIDE_URL = "https://blog.baicaizhale.top/post/create-cf-key-for-fhai";
     private static final String OPENAI_EXAMPLE_URL = "https://api.deepseek.com/chat/completions";
+    private static final String ANTHROPIC_EXAMPLE_URL = "https://api.anthropic.com";
     private static final String DS_PRICING_URL = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing#%E7%BD%91%E9%A1%B5%E6%90%9C%E7%B4%A2%E4%B8%8E%E6%8A%93%E5%8F%96%E4%BB%B7%E6%A0%BC";
     /** 模型列表分页大小 */
     private static final int MODELS_PAGE_SIZE = 8;
@@ -95,7 +96,8 @@ public class InitWizardManager {
      * 注册与 AI 提供商解耦：注册了也可以选 OpenAI/Cloudflare（此时 Fancy 搜索仍可用）。
      */
     private enum ProviderSub {
-        REGISTER_ASK, CHOOSE, FANCY_KEY, DS_KEY, OPENAI_URL, OPENAI_KEY, OPENAI_NET_RETRY, OPENAI_MODELS, OPENAI_MANUAL_MODEL, CF_KEY
+        REGISTER_ASK, CHOOSE, FANCY_KEY, DS_KEY, OPENAI_URL, OPENAI_KEY, OPENAI_NET_RETRY, OPENAI_MODELS, OPENAI_MANUAL_MODEL, CF_KEY,
+        ANTHROPIC_URL, ANTHROPIC_KEY, ANTHROPIC_MODEL
     }
 
     /**
@@ -305,6 +307,10 @@ public class InitWizardManager {
                     session.providerLabel = I18n.t("wizard.provider.3");
                     session.providerSub = ProviderSub.CF_KEY;
                     renderCfKey(player);
+                } else if (lower.equals("4") || lower.equals("anthropic") || lower.equals("claude")) {
+                    session.providerLabel = I18n.t("wizard.provider.4");
+                    session.providerSub = ProviderSub.ANTHROPIC_URL;
+                    renderAnthropicUrl(player);
                 } else {
                     player.sendMessage(I18n.t("wizard.invalid.input", input));
                 }
@@ -327,6 +333,12 @@ public class InitWizardManager {
                 return true;
             case CF_KEY:
                 return handleCfKeyInput(player, session, input);
+            case ANTHROPIC_URL:
+                return handleAnthropicUrl(player, session, input);
+            case ANTHROPIC_KEY:
+                return handleAnthropicKey(player, session, input);
+            case ANTHROPIC_MODEL:
+                return handleAnthropicModel(player, session, input);
             default:
                 return true;
         }
@@ -595,6 +607,77 @@ public class InitWizardManager {
         player.sendMessage(I18n.t("wizard.openai.saved", trimmed));
         session.providerSub = ProviderSub.CHOOSE;
         goTo(player, session, Step.SEARCH);
+    }
+
+    // ============================================================
+    //  Anthropic Messages 协议流程：URL → Key → 手动输模型（不做模型列表拉取，
+    //  Anthropic 协议网关的 /v1/models 返回形态不一，直接手填最稳）
+    // ============================================================
+
+    private boolean handleAnthropicUrl(Player player, WizardSession session, String input) {
+        String lower = input.toLowerCase();
+        String url;
+        if (lower.equals("yes")) {
+            url = ANTHROPIC_EXAMPLE_URL;
+        } else {
+            url = input;
+            if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+                player.sendMessage(I18n.t("wizard.anthropic.url.invalid"));
+                return true;
+            }
+        }
+        session.openAiUrl = url.trim();
+        session.providerSub = ProviderSub.ANTHROPIC_KEY;
+        renderAnthropicKey(player);
+        return true;
+    }
+
+    private boolean handleAnthropicKey(Player player, WizardSession session, String input) {
+        if (input.isEmpty() || input.toLowerCase().startsWith("/") || input.equalsIgnoreCase("yes")) {
+            player.sendMessage(I18n.t("wizard.invalid.input", input));
+            return true;
+        }
+        session.openAiKey = input.trim();
+        session.providerSub = ProviderSub.ANTHROPIC_MODEL;
+        renderAnthropicModel(player);
+        return true;
+    }
+
+    private boolean handleAnthropicModel(Player player, WizardSession session, String input) {
+        String trimmed = input.trim();
+        if (trimmed.isEmpty() || trimmed.toLowerCase().startsWith("/")) {
+            player.sendMessage(I18n.t("wizard.invalid.input", input));
+            return true;
+        }
+        ConfigManager cm = plugin.getConfigManager();
+        cm.set("provider.ai", "anthropic");
+        cm.set("anthropic.api_url", session.openAiUrl);
+        cm.set("anthropic.api_key", session.openAiKey);
+        cm.set("anthropic.model", trimmed);
+        player.sendMessage(I18n.t("wizard.anthropic.saved", trimmed));
+        session.providerSub = ProviderSub.CHOOSE;
+        goTo(player, session, Step.SEARCH);
+        return true;
+    }
+
+    private void renderAnthropicUrl(Player player) {
+        sendCardTop(player, Step.PROVIDER);
+        player.sendMessage(I18n.t("wizard.anthropic.url.question"));
+        player.sendMessage(I18n.t("wizard.anthropic.url.example"));
+        player.sendMessage(I18n.t("wizard.anthropic.url.useexample"));
+        sendCardFooter(player, false);
+    }
+
+    private void renderAnthropicKey(Player player) {
+        sendCardTop(player, Step.PROVIDER);
+        player.sendMessage(I18n.t("wizard.anthropic.key.question"));
+        sendCardFooter(player, false);
+    }
+
+    private void renderAnthropicModel(Player player) {
+        sendCardTop(player, Step.PROVIDER);
+        player.sendMessage(I18n.t("wizard.anthropic.model.question"));
+        sendCardFooter(player, false);
     }
 
     private boolean handleCfKeyInput(Player player, WizardSession session, String input) {

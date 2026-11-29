@@ -4177,6 +4177,9 @@ public class CLIManager {
         if (plugin.getConfigManager().isDeepSeekAi()) {
             return plugin.getConfigManager().getDeepSeekModel();
         }
+        if (plugin.getConfigManager().isAnthropicAi()) {
+            return plugin.getConfigManager().getAnthropicModel();
+        }
         if ("openai".equalsIgnoreCase(plugin.getConfigManager().getProvider())) {
             return plugin.getConfigManager().getOpenAiModel();
         }
