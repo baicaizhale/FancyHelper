@@ -305,6 +305,20 @@ public class ResponseParser {
                 parseMessageItem(item, content);
             } else if ("reasoning".equals(itemType)) {
                 parseReasoningItem(item, content);
+            } else if ("function_call".equals(itemType)) {
+                // OpenAI Responses 官方形态：function_call 是顶层 output 项（CF gpt-oss 的嵌在 message.content 里）
+                String name = item.has("name") && !item.get("name").isJsonNull()
+                        ? item.get("name").getAsString() : null;
+                if (name != null) {
+                    String callId = item.has("call_id") && !item.get("call_id").isJsonNull()
+                            ? item.get("call_id").getAsString() : null;
+                    String args = item.has("arguments") && !item.get("arguments").isJsonNull()
+                            ? item.get("arguments").getAsString() : "";
+                    if (content.toolCalls == null) {
+                        content.toolCalls = new ArrayList<>();
+                    }
+                    content.toolCalls.add(new NativeToolCall(callId, name, args));
+                }
             }
         }
 
