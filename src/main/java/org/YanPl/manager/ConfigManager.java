@@ -292,6 +292,12 @@ public class ConfigManager {
                         + "搜索与网页抓取同步切换为 DeepSeek 官方 API（原 openai 段保留未动）");
             }
 
+            // 迁移完成后把 version 戳成当前插件版本。
+            // 此前 version 保持新模板里的值：一旦发版只抬 plugin.yml 而未同步模板 config.yml
+            // （v4.4.3 起即如此），config 版本会永远落后插件版本，导致每次启动都重复迁移，
+            // 且模板里没有的用户自定义键每次启动都会被清掉。
+            newConfig.set("version", pluginVersion);
+
             try {
                 newConfig.save(configFile);
                 // 删除旧的 lib JAR，再释放最新的 ReloadService JAR
