@@ -641,6 +641,24 @@ public class StreamingHandler {
                                     : (usage.has("prompt_tokens") ? usage.get("prompt_tokens").getAsLong() : 0);
                             long ct = usage.has("output_tokens") ? usage.get("output_tokens").getAsLong()
                                     : (usage.has("completion_tokens") ? usage.get("completion_tokens").getAsLong() : 0);
+                            // OpenAI 自动缓存命中数：usage.input_tokens_details.cached_tokens
+                            // （chat/completions 兼容字段为 prompt_tokens_details.cached_tokens）
+                            long cached = 0;
+                            if (usage.has("input_tokens_details") && usage.get("input_tokens_details").isJsonObject()) {
+                                JsonObject details = usage.getAsJsonObject("input_tokens_details");
+                                if (details.has("cached_tokens") && !details.get("cached_tokens").isJsonNull()) {
+                                    cached = details.get("cached_tokens").getAsLong();
+                                }
+                            } else if (usage.has("prompt_tokens_details") && usage.get("prompt_tokens_details").isJsonObject()) {
+                                JsonObject details = usage.getAsJsonObject("prompt_tokens_details");
+                                if (details.has("cached_tokens") && !details.get("cached_tokens").isJsonNull()) {
+                                    cached = details.get("cached_tokens").getAsLong();
+                                }
+                            }
+                            if (cached > 0) {
+                                pendingUsageCacheHit = cached;
+                                pendingUsageCacheMiss = Math.max(0, pt - cached);
+                            }
                             if (pt > 0 || ct > 0) {
                                 pendingUsageInput = pt;
                                 pendingUsageOutput = ct;
@@ -810,7 +828,20 @@ public class StreamingHandler {
                         if (message.has("usage") && message.get("usage").isJsonObject()) {
                             JsonObject usage = message.getAsJsonObject("usage");
                             if (usage.has("input_tokens") && !usage.get("input_tokens").isJsonNull()) {
-                                pendingUsageInput = usage.get("input_tokens").getAsLong();
+                                // Anthropic 的输入 token 拆三段：input_tokens（未缓存/未写入）+
+                                // cache_creation_input_tokens（本轮写入缓存）+ cache_read_input_tokens（缓存命中）
+                                long in = usage.get("input_tokens").getAsLong();
+                                long cacheWrite = usage.has("cache_creation_input_tokens")
+                                        && !usage.get("cache_creation_input_tokens").isJsonNull()
+                                        ? usage.get("cache_creation_input_tokens").getAsLong() : 0;
+                                long cacheRead = usage.has("cache_read_input_tokens")
+                                        && !usage.get("cache_read_input_tokens").isJsonNull()
+                                        ? usage.get("cache_read_input_tokens").getAsLong() : 0;
+                                pendingUsageInput = in + cacheWrite + cacheRead;
+                                if (cacheRead > 0 || cacheWrite > 0) {
+                                    pendingUsageCacheHit = cacheRead;
+                                    pendingUsageCacheMiss = in + cacheWrite;
+                                }
                                 usageSeen = true;
                             }
                         }

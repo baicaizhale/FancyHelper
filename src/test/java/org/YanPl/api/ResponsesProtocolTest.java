@@ -119,6 +119,35 @@ class ResponsesProtocolTest {
         assertTrue(body.get("stream").getAsBoolean());
     }
 
+    @Test
+    @DisplayName("会话级 prompt_cache_key 附加到请求体")
+    void testBodyPromptCacheKey() throws Exception {
+        Method m = LLMClient.class.getDeclaredMethod("buildResponsesBody", JsonArray.class, String.class, boolean.class, String.class);
+        m.setAccessible(true);
+        JsonObject body = (JsonObject) m.invoke(client, openAiStyleMessages(), "gpt-5.1", true, "fh-session-123");
+        assertEquals("fh-session-123", body.get("prompt_cache_key").getAsString());
+    }
+
+    @Test
+    @DisplayName("无缓存键时不发 prompt_cache_key（标题生成等一次性调用）")
+    void testBodyNoPromptCacheKey() throws Exception {
+        JsonObject body = invokeBodyBuilder(openAiStyleMessages(), "gpt-5.1", true);
+        assertFalse(body.has("prompt_cache_key"));
+    }
+
+    @Test
+    @DisplayName("Responses response.completed 的 cached_tokens 映射为命中")
+    void testSseResponsesCacheUsage() throws Exception {
+        newHandler();
+        feed("{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3500,\"output_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":3328}}}}");
+        java.lang.reflect.Field fHit = StreamingHandler.class.getDeclaredField("pendingUsageCacheHit");
+        fHit.setAccessible(true);
+        java.lang.reflect.Field fMiss = StreamingHandler.class.getDeclaredField("pendingUsageCacheMiss");
+        fMiss.setAccessible(true);
+        assertEquals(3328L, fHit.getLong(handler));
+        assertEquals(172L, fMiss.getLong(handler));
+    }
+
     // ======================== 非流式响应解析 ========================
 
     @Test

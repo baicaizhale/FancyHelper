@@ -620,6 +620,17 @@ public class LLMClient {
      * max_tokens 为协议必填字段。
      */
     private JsonObject buildAnthropicBody(JsonArray messagesArray, String model, boolean stream) {
+        return buildAnthropicBody(messagesArray, model, stream, false);
+    }
+
+    /**
+     * 构建 Anthropic 请求体。
+     * @param enableCaching true 时启用 Anthropic 显式 prompt caching：
+     *                      system 块尾部 + 最后一条消息各打一个 cache_control 断点
+     *                      （系统提示词与工具定义作为稳定前缀被缓存，末条断点随对话前移复用历史缓存）。
+     *                      一次性调用（标题生成等）不要开启，避免只写不读的 1.25 倍写入成本。
+     */
+    private JsonObject buildAnthropicBody(JsonArray messagesArray, String model, boolean stream, boolean enableCaching) {
         JsonArray chatMessages = new JsonArray();
         StringBuilder systemBuffer = new StringBuilder();
         for (JsonElement element : messagesArray) {
@@ -637,7 +648,21 @@ public class LLMClient {
         bodyJson.addProperty("model", model);
         bodyJson.addProperty("max_tokens", plugin.getConfigManager().getAnthropicMaxTokens());
         if (systemBuffer.length() > 0) {
-            bodyJson.addProperty("system", systemBuffer.toString());
+            if (enableCaching) {
+                // cache_control 只能挂在 content 块上，system 需用块数组形态
+                JsonObject block = new JsonObject();
+                block.addProperty("type", "text");
+                block.addProperty("text", systemBuffer.toString());
+                block.add("cache_control", cacheControlEphemeral());
+                JsonArray systemBlocks = new JsonArray();
+                systemBlocks.add(block);
+                bodyJson.add("system", systemBlocks);
+            } else {
+                bodyJson.addProperty("system", systemBuffer.toString());
+            }
+        }
+        if (enableCaching && !chatMessages.isEmpty()) {
+            markLastAnthropicMessageCacheBreakpoint(chatMessages);
         }
         bodyJson.add("messages", chatMessages);
         attachTemperatureAnthropic(bodyJson);
@@ -647,11 +672,64 @@ public class LLMClient {
         return bodyJson;
     }
 
+    /** Anthropic ephemeral 缓存断点标记（默认 5 分钟 TTL，命中一次即续期）。 */
+    private JsonObject cacheControlEphemeral() {
+        JsonObject cacheControl = new JsonObject();
+        cacheControl.addProperty("type", "ephemeral");
+        return cacheControl;
+    }
+
+    /**
+     * 把最后一条消息的文本内容改成「文本块 + cache_control」形态，
+     * 使本轮之前的完整前缀（system/工具/历史）进入缓存，下一轮从该断点读取。
+     */
+    private void markLastAnthropicMessageCacheBreakpoint(JsonArray chatMessages) {
+        JsonObject last = chatMessages.get(chatMessages.size() - 1).getAsJsonObject();
+        if (!last.has("content")) {
+            return;
+        }
+        JsonElement contentEl = last.get("content");
+        if (contentEl == null || contentEl.isJsonNull()) {
+            return;
+        }
+        if (contentEl.isJsonArray()) {
+            // 已是块数组（当前流程不会出现）：给最后一个文本块挂断点即可
+            JsonArray blocks = contentEl.getAsJsonArray();
+            if (!blocks.isEmpty() && blocks.get(blocks.size() - 1).isJsonObject()) {
+                JsonObject lastBlock = blocks.get(blocks.size() - 1).getAsJsonObject();
+                if (!lastBlock.has("cache_control")) {
+                    lastBlock.add("cache_control", cacheControlEphemeral());
+                }
+            }
+            return;
+        }
+        if (!contentEl.isJsonPrimitive()) {
+            return;
+        }
+        JsonObject block = new JsonObject();
+        block.addProperty("type", "text");
+        block.addProperty("text", contentEl.getAsString());
+        block.add("cache_control", cacheControlEphemeral());
+        JsonArray blocks = new JsonArray();
+        blocks.add(block);
+        last.add("content", blocks);
+    }
+
     /**
      * 构建 OpenAI Responses 请求体：system 消息摘出拼到 instructions 字段，
      * 其余消息作为 input 数组直传（content 为字符串的简化形态，官方协议支持）。
      */
     private JsonObject buildResponsesBody(JsonArray messagesArray, String model, boolean stream) {
+        return buildResponsesBody(messagesArray, model, stream, null);
+    }
+
+    /**
+     * 构建 Responses 请求体。
+     * @param promptCacheKey 非空时附加 prompt_cache_key：同一会话固定 key，
+     *                       让上游把请求路由到相近节点，提高自动前缀缓存命中率；
+     *                       一次性调用（标题生成等）传 null 不附加。
+     */
+    private JsonObject buildResponsesBody(JsonArray messagesArray, String model, boolean stream, String promptCacheKey) {
         JsonArray inputItems = new JsonArray();
         StringBuilder systemBuffer = new StringBuilder();
         for (JsonElement element : messagesArray) {
@@ -673,11 +751,22 @@ public class LLMClient {
         bodyJson.add("input", inputItems);
         // Responses API 的输出上限字段名与 chat/completions 不同
         bodyJson.addProperty("max_output_tokens", 10000);
+        if (promptCacheKey != null && !promptCacheKey.isEmpty()) {
+            bodyJson.addProperty("prompt_cache_key", promptCacheKey);
+        }
         attachTemperature(bodyJson);
         if (stream) {
             bodyJson.addProperty("stream", true);
         }
         return bodyJson;
+    }
+
+    /** 会话级缓存路由键：同一会话的请求固定 key，缩短上游缓存路由距离。 */
+    private String sessionPromptCacheKey(DialogueSession session) {
+        if (session == null || session.getSessionUUID() == null || session.getSessionUUID().isEmpty()) {
+            return null;
+        }
+        return "fh-" + session.getSessionUUID();
     }
 
     /**
@@ -911,7 +1000,7 @@ public class LLMClient {
         }
 
         JsonArray messagesArray = buildMessagesArray(player, session, systemPrompts, false);
-        JsonObject bodyJson = buildResponsesBody(messagesArray, model, false);
+        JsonObject bodyJson = buildResponsesBody(messagesArray, model, false, sessionPromptCacheKey(session));
         attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.RESPONSES);
 
         String bodyString = gson.toJson(bodyJson);
@@ -923,6 +1012,17 @@ public class LLMClient {
 
             // 记录原始输入和输出到调试日志文件
             logInteraction(session, bodyString, responseBody);
+
+            // 部分 Responses 兼容网关不认 prompt_cache_key：去掉后重试一次
+            if ((statusCode == 400 || statusCode == 422) && bodyJson.has("prompt_cache_key")) {
+                plugin.getLogger().warning("[AI] 上游拒绝 prompt_cache_key (" + statusCode + ")，去掉后重试...");
+                bodyJson.remove("prompt_cache_key");
+                bodyString = gson.toJson(bodyJson);
+                response = sendWithRetryable(apiUrl, bearerHeaders(apiKey), bodyString);
+                responseBody = response.body();
+                statusCode = response.statusCode();
+                logInteraction(session, bodyString, responseBody);
+            }
 
             if (statusCode != 200) {
                 // 特殊处理 Content Exists Risk（内容风控）
@@ -972,7 +1072,7 @@ public class LLMClient {
         }
 
         JsonArray messagesArray = buildMessagesArray(player, session, systemPrompts, false);
-        JsonObject bodyJson = buildAnthropicBody(messagesArray, model, false);
+        JsonObject bodyJson = buildAnthropicBody(messagesArray, model, false, true);
         attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.ANTHROPIC);
 
         String bodyString = gson.toJson(bodyJson);
@@ -984,6 +1084,19 @@ public class LLMClient {
 
             // 记录原始输入和输出到调试日志文件
             logInteraction(session, bodyString, responseBody);
+
+            // 第三方 Anthropic 协议实现可能不认 cache_control（返回 400/422）：
+            // 去掉缓存断点重试一次，保证缓存优化不会拖垮基本可用性
+            if ((statusCode == 400 || statusCode == 422) && bodyString.contains("cache_control")) {
+                plugin.getLogger().warning("[AI] 上游拒绝 cache_control (" + statusCode + ")，去掉缓存断点重试...");
+                bodyJson = buildAnthropicBody(messagesArray, model, false, false);
+                attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.ANTHROPIC);
+                bodyString = gson.toJson(bodyJson);
+                response = sendWithRetryable(apiUrl, anthropicHeaders(apiKey), bodyString);
+                responseBody = response.body();
+                statusCode = response.statusCode();
+                logInteraction(session, bodyString, responseBody);
+            }
 
             if (statusCode != 200) {
                 // 原生函数调用被 provider 拒绝（400/422）：去掉 tools 重试，走文本协议
@@ -2299,7 +2412,7 @@ public class LLMClient {
         }
 
         JsonArray messagesArray = buildMessagesArray(player, session, systemPrompts, false);
-        JsonObject bodyJson = buildResponsesBody(messagesArray, model, true);
+        JsonObject bodyJson = buildResponsesBody(messagesArray, model, true, sessionPromptCacheKey(session));
         attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.RESPONSES);
 
         String bodyString = gson.toJson(bodyJson);
@@ -2310,6 +2423,22 @@ public class LLMClient {
         try {
             HttpRequest request = buildPostRequest(apiUrl, bearerHeaders(apiKey), bodyString);
             HttpResponse<InputStream> response = sendWithRetryStream(request, HttpResponse.BodyHandlers.ofInputStream());
+
+            // 部分 Responses 兼容网关不认 prompt_cache_key：去掉后重试一次
+            if ((response.statusCode() == 400 || response.statusCode() == 422) && bodyJson.has("prompt_cache_key")) {
+                String firstError = new String(response.body().readAllBytes(), StandardCharsets.UTF_8);
+                plugin.getLogger().warning("[AI] 上游拒绝 prompt_cache_key (" + response.statusCode() + ")，去掉后重试: "
+                        + (firstError.length() > 200 ? firstError.substring(0, 200) : firstError));
+                bodyJson.remove("prompt_cache_key");
+                bodyString = gson.toJson(bodyJson);
+                HttpRequest retryRequest = buildPostRequest(apiUrl, bearerHeaders(apiKey), bodyString);
+                response = sendWithRetryStream(retryRequest, HttpResponse.BodyHandlers.ofInputStream());
+                if (response.statusCode() != 200) {
+                    String errorBody = new String(response.body().readAllBytes(), StandardCharsets.UTF_8);
+                    throw new IOException("Responses 流式请求失败: " + response.statusCode() + " - " + errorBody);
+                }
+                return streamingHandler.processStream(response);
+            }
 
             if (response.statusCode() != 200) {
                 String errorBody = new String(response.body().readAllBytes(), StandardCharsets.UTF_8);
@@ -2345,7 +2474,7 @@ public class LLMClient {
         }
 
         JsonArray messagesArray = buildMessagesArray(player, session, systemPrompts, false);
-        JsonObject bodyJson = buildAnthropicBody(messagesArray, model, true);
+        JsonObject bodyJson = buildAnthropicBody(messagesArray, model, true, true);
         attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.ANTHROPIC);
 
         String bodyString = gson.toJson(bodyJson);
@@ -2356,6 +2485,23 @@ public class LLMClient {
         try {
             HttpRequest request = buildPostRequest(apiUrl, anthropicHeaders(apiKey), bodyString);
             HttpResponse<InputStream> response = sendWithRetryStream(request, HttpResponse.BodyHandlers.ofInputStream());
+
+            // 第三方 Anthropic 协议实现可能不认 cache_control：去掉缓存断点重试一次
+            if ((response.statusCode() == 400 || response.statusCode() == 422) && bodyString.contains("cache_control")) {
+                String firstError = new String(response.body().readAllBytes(), StandardCharsets.UTF_8);
+                plugin.getLogger().warning("[AI] 上游拒绝 cache_control (" + response.statusCode() + ")，去掉缓存断点重试: "
+                        + (firstError.length() > 200 ? firstError.substring(0, 200) : firstError));
+                bodyJson = buildAnthropicBody(messagesArray, model, true, false);
+                attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.ANTHROPIC);
+                bodyString = gson.toJson(bodyJson);
+                HttpRequest retryRequest = buildPostRequest(apiUrl, anthropicHeaders(apiKey), bodyString);
+                response = sendWithRetryStream(retryRequest, HttpResponse.BodyHandlers.ofInputStream());
+                if (response.statusCode() != 200) {
+                    String errorBody = new String(response.body().readAllBytes(), StandardCharsets.UTF_8);
+                    throw new IOException("Anthropic 流式请求失败: " + response.statusCode() + " - " + errorBody);
+                }
+                return streamingHandler.processStream(response);
+            }
 
             if (response.statusCode() != 200) {
                 String errorBody = new String(response.body().readAllBytes(), StandardCharsets.UTF_8);

@@ -150,6 +150,61 @@ class AnthropicProtocolTest {
         assertFalse(body.has("temperature"));
     }
 
+    // ======================== prompt caching ========================
+
+    private JsonObject invokeBodyBuilderWithCaching(JsonArray messages, String model, boolean stream, boolean caching) throws Exception {
+        Method m = LLMClient.class.getDeclaredMethod("buildAnthropicBody", JsonArray.class, String.class, boolean.class, boolean.class);
+        m.setAccessible(true);
+        return (JsonObject) m.invoke(client, messages, model, stream, caching);
+    }
+
+    @Test
+    @DisplayName("开启缓存时 system 为带 cache_control 的块数组")
+    void testCachingSystemBlock() throws Exception {
+        JsonObject body = invokeBodyBuilderWithCaching(openAiStyleMessages(), "claude-sonnet-4-5", true, true);
+        assertTrue(body.get("system").isJsonArray(), "system 应为块数组才能挂 cache_control");
+        JsonObject sysBlock = body.getAsJsonArray("system").get(0).getAsJsonObject();
+        assertEquals("text", sysBlock.get("type").getAsString());
+        assertEquals("系统提示词A\n\n系统提示词B", sysBlock.get("text").getAsString());
+        assertEquals("ephemeral", sysBlock.getAsJsonObject("cache_control").get("type").getAsString());
+    }
+
+    @Test
+    @DisplayName("开启缓存时最后一条消息内容为带 cache_control 的块数组")
+    void testCachingLastMessageBreakpoint() throws Exception {
+        JsonObject body = invokeBodyBuilderWithCaching(openAiStyleMessages(), "claude-sonnet-4-5", true, true);
+        JsonArray messages = body.getAsJsonArray("messages");
+        JsonObject last = messages.get(messages.size() - 1).getAsJsonObject();
+        assertTrue(last.get("content").isJsonArray(), "末条消息 content 应为块数组");
+        JsonObject block = last.getAsJsonArray("content").get(0).getAsJsonObject();
+        assertEquals("再见", block.get("text").getAsString());
+        assertEquals("ephemeral", block.getAsJsonObject("cache_control").get("type").getAsString());
+    }
+
+    @Test
+    @DisplayName("不开启缓存时不发 cache_control（标题生成等一次性调用）")
+    void testCachingDisabled() throws Exception {
+        JsonObject body = invokeBodyBuilderWithCaching(openAiStyleMessages(), "claude-sonnet-4-5", false, false);
+        assertFalse(gson.toJson(body).contains("cache_control"));
+        assertTrue(body.get("system").isJsonPrimitive());
+    }
+
+    @Test
+    @DisplayName("Anthropic message_start 缓存字段映射为命中/未命中")
+    void testSseAnthropicCacheUsage() throws Exception {
+        newHandler();
+        feed("{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":50,\"cache_read_input_tokens\":3200}}}");
+        java.lang.reflect.Field fIn = StreamingHandler.class.getDeclaredField("pendingUsageInput");
+        fIn.setAccessible(true);
+        java.lang.reflect.Field fHit = StreamingHandler.class.getDeclaredField("pendingUsageCacheHit");
+        fHit.setAccessible(true);
+        java.lang.reflect.Field fMiss = StreamingHandler.class.getDeclaredField("pendingUsageCacheMiss");
+        fMiss.setAccessible(true);
+        assertEquals(3350L, fIn.getLong(handler), "prompt 总量应为三段之和");
+        assertEquals(3200L, fHit.getLong(handler));
+        assertEquals(150L, fMiss.getLong(handler), "未命中 = input + cache_creation");
+    }
+
     // ======================== 非流式响应解析 ========================
 
     @Test
