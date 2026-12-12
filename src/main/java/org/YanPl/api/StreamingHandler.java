@@ -69,6 +69,9 @@ public class StreamingHandler {
     // stop / length（达到 max_tokens 或上下文上限）/ tool_calls / content_filter / insufficient_system_resource 等；
     // 流未给出时为 null。此前流式路径不记录它，日志里写死 "stop"，输出被截断时上层无从得知。
     private volatile String streamFinishReason = null;
+    // 上游在流中途以数据帧报错的内容（Anthropic 的 error 事件、Responses 的 error/response.failed、
+    // 部分网关的 {"error":...}）。非 null 表示本次流失败：processStream 结束时抛出，不把半截回复当正常完成。
+    private volatile String streamError = null;
 
     // 原生函数调用（Native Function Calling）累加器
     // 流式 tool_calls 跨多个 SSE delta 分片到达：id+name 在首个 delta，arguments 是后续 delta 的 JSON 片段
@@ -194,6 +197,61 @@ public class StreamingHandler {
     }
 
     /**
+     * 解析 Anthropic 的 usage。input_tokens 不含缓存命中，总输入 = input + cache_creation + cache_read。
+     * message_start 只带初始值，最终用量以最后一条 message_delta 为准，所以各字段出现即覆盖。
+     * 上游根本不报缓存字段（未实现 prompt caching 的兼容端点）时不记命中统计，避免每轮都刷一条 0%。
+     */
+    private void applyAnthropicUsage(JsonObject usage) {
+        boolean seen = false;
+        if (usage.has("input_tokens") && !usage.get("input_tokens").isJsonNull()) {
+            long in = usage.get("input_tokens").getAsLong();
+            boolean hasWrite = usage.has("cache_creation_input_tokens")
+                    && !usage.get("cache_creation_input_tokens").isJsonNull();
+            boolean hasRead = usage.has("cache_read_input_tokens")
+                    && !usage.get("cache_read_input_tokens").isJsonNull();
+            long cacheWrite = hasWrite ? usage.get("cache_creation_input_tokens").getAsLong() : 0;
+            long cacheRead = hasRead ? usage.get("cache_read_input_tokens").getAsLong() : 0;
+            pendingUsageInput = in + cacheWrite + cacheRead;
+            if (hasWrite || hasRead) {
+                pendingUsageCacheHit = cacheRead;
+                pendingUsageCacheMiss = in + cacheWrite;
+            }
+            seen = true;
+        }
+        if (usage.has("output_tokens") && !usage.get("output_tokens").isJsonNull()) {
+            pendingUsageOutput = usage.get("output_tokens").getAsLong();
+            seen = true;
+        }
+        if (seen) {
+            usageSeen = true;
+        }
+    }
+
+    /** 把上游错误对象压成一行：type/code + message（过长截断，避免刷屏聊天框）。 */
+    private static String describeError(JsonObject error) {
+        String type = error.has("type") && !error.get("type").isJsonNull() ? error.get("type").getAsString()
+                : error.has("code") && !error.get("code").isJsonNull() ? error.get("code").getAsString() : null;
+        String message = error.has("message") && !error.get("message").isJsonNull()
+                ? error.get("message").getAsString() : null;
+        String detail;
+        if (type != null && message != null) {
+            detail = type + " - " + message;
+        } else if (message != null) {
+            detail = message;
+        } else {
+            detail = type != null ? type : error.toString();
+        }
+        return detail.length() > 300 ? detail.substring(0, 300) + "..." : detail;
+    }
+
+    /** 记录流中途的上游错误（只保留第一条）。 */
+    private void recordStreamError(String detail) {
+        if (detail != null && !detail.isEmpty() && streamError == null) {
+            streamError = "上游流式响应中断: " + detail;
+        }
+    }
+
+    /**
      * 思考结束回调是否已触发
      */
     public boolean hasReasoningCompleteFired() {
@@ -231,6 +289,7 @@ public class StreamingHandler {
             nativeToolAccum.clear();
             nativeToolCalls = List.of();
             streamFinishReason = null;
+            streamError = null;
 
             logger.info("[Stream] 流式输出已取消并清理资源");
         } catch (Exception e) {
@@ -263,6 +322,7 @@ public class StreamingHandler {
         nativeToolAccum.clear();
         nativeToolCalls = List.of();
         streamFinishReason = null;
+        streamError = null;
         StringBuilder fullText = new StringBuilder();
         StringBuilder nonSseFallback = new StringBuilder();  // 非SSE回退缓冲
         // 上次做思考循环重复检测时的思考内容长度：按 LOOP_CHECK_INTERVAL 节流重查
@@ -421,6 +481,12 @@ public class StreamingHandler {
                     logger.warning("[Stream] 非SSE回退解析失败: " + e.getMessage());
                 }
             }
+
+            // 上游在流中途报错：半截回复不算完成，交给错误回调提示玩家（可 /cli retry）。
+            // 此前这类错误帧被静默丢弃，流随后的 EOF 会被当成正常结束，玩家拿到一条残缺或空白的回复。
+            if (streamError != null && !isCancelled.get()) {
+                throw new IOException(streamError);
+            }
             
             flushRemainingBuffer();
 
@@ -541,9 +607,16 @@ public class StreamingHandler {
             }
 
             // 标记本 chunk 是否包含 reasoning（思考）内容或纯控制信息
-            // （finish_reason / usage / tool_calls），若是则无需在末尾打印"无法提取文本"的调试日志
+            // （finish_reason / usage / tool_calls），若是则无需在末尾打印"无法提取"的调试日志
             boolean hasReasoningInChunk = false;
             boolean hasControlData = false;
+
+            // 流中途的错误帧（通用 {"error":{...}} 形态：Anthropic 的 error 事件及其无名错误帧、
+            // 部分网关在 200 之后补发的错误帧）。记下来由 processStream 在流结束时抛出。
+            if (json.has("error") && json.get("error").isJsonObject()) {
+                recordStreamError(describeError(json.getAsJsonObject("error")));
+                return null;
+            }
 
             // 检测 SSE usage 字段（API 返回的真实 token 消耗）。
             // 某些模型会在每个 chunk 都附带 usage（累计值），只暂存最后一次，流结束时统一触发一次
@@ -707,9 +780,22 @@ public class StreamingHandler {
                     }
                     return null;
                 }
-                // OpenAI 官方错误事件：标记控制数据避免刷"无法提取"调试日志
-                if ("error".equals(type) || "response.failed".equals(type)) {
-                    hasControlData = true;
+                // OpenAI 官方错误事件：顶层 error 事件自带 code/message；response.failed 的错误在 response.error 里
+                if ("error".equals(type)) {
+                    String detail = json.has("message") && !json.get("message").isJsonNull()
+                            ? json.get("message").getAsString() : describeError(json);
+                    recordStreamError(detail);
+                    return null;
+                }
+                if ("response.failed".equals(type)) {
+                    String detail = "";
+                    if (json.has("response") && json.get("response").isJsonObject()) {
+                        JsonObject resp = json.getAsJsonObject("response");
+                        if (resp.has("error") && resp.get("error").isJsonObject()) {
+                            detail = describeError(resp.getAsJsonObject("error"));
+                        }
+                    }
+                    recordStreamError("response.failed" + (detail.isEmpty() ? "" : ": " + detail));
                     return null;
                 }
                 // 捕获思考模型的 reasoning 事件
@@ -865,24 +951,7 @@ public class StreamingHandler {
                     if (json.has("message") && json.get("message").isJsonObject()) {
                         JsonObject message = json.getAsJsonObject("message");
                         if (message.has("usage") && message.get("usage").isJsonObject()) {
-                            JsonObject usage = message.getAsJsonObject("usage");
-                            if (usage.has("input_tokens") && !usage.get("input_tokens").isJsonNull()) {
-                                // Anthropic 的输入 token 拆三段：input_tokens（未缓存/未写入）+
-                                // cache_creation_input_tokens（本轮写入缓存）+ cache_read_input_tokens（缓存命中）
-                                long in = usage.get("input_tokens").getAsLong();
-                                long cacheWrite = usage.has("cache_creation_input_tokens")
-                                        && !usage.get("cache_creation_input_tokens").isJsonNull()
-                                        ? usage.get("cache_creation_input_tokens").getAsLong() : 0;
-                                long cacheRead = usage.has("cache_read_input_tokens")
-                                        && !usage.get("cache_read_input_tokens").isJsonNull()
-                                        ? usage.get("cache_read_input_tokens").getAsLong() : 0;
-                                pendingUsageInput = in + cacheWrite + cacheRead;
-                                if (cacheRead > 0 || cacheWrite > 0) {
-                                    pendingUsageCacheHit = cacheRead;
-                                    pendingUsageCacheMiss = in + cacheWrite;
-                                }
-                                usageSeen = true;
-                            }
+                            applyAnthropicUsage(message.getAsJsonObject("usage"));
                         }
                     }
                     return null;
@@ -898,12 +967,10 @@ public class StreamingHandler {
                                     : "refusal".equals(stopReason) ? "content_filter" : stopReason);
                         }
                     }
+                    // 最终用量以最后一条 message_delta 为准（DeepSeek 兼容端点实测：最终输入量与
+                    // 缓存命中数都在这里，message_start 里只是初始值），字段出现即覆盖
                     if (json.has("usage") && json.get("usage").isJsonObject()) {
-                        JsonObject usage = json.getAsJsonObject("usage");
-                        if (usage.has("output_tokens") && !usage.get("output_tokens").isJsonNull()) {
-                            pendingUsageOutput = usage.get("output_tokens").getAsLong();
-                            usageSeen = true;
-                        }
+                        applyAnthropicUsage(json.getAsJsonObject("usage"));
                     }
                     return null;
                 }
