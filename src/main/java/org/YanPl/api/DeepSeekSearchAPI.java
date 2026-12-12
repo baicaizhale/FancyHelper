@@ -29,6 +29,29 @@ public class DeepSeekSearchAPI {
     // DeepSeek Search/Fetch API 官方端点（与 chat completions 同一 Bearer 鉴权）
     private static final String SEARCH_URL = "https://api.deepseek.com/v1/tools/search";
     private static final String FETCH_URL = "https://api.deepseek.com/v1/tools/fetch";
+    /** Search API 的 query 上限（Unicode 字符数），超出上游直接 400 */
+    static final int MAX_QUERY_CHARS = 128;
+
+    /**
+     * 把模型给的搜索词收敛到 Search API 接受的范围：去首尾空白，按 Unicode 码点截到 128 字符。
+     * 模型偶尔把整句话甚至一段话塞进 query，超长会被 400 拒掉，白耗一轮工具调用。
+     *
+     * @return 有效搜索词；为空或全空白时返回 null
+     */
+    static String normalizeQuery(String query) {
+        if (query == null) {
+            return null;
+        }
+        String trimmed = query.strip();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        int codePoints = trimmed.codePointCount(0, trimmed.length());
+        if (codePoints <= MAX_QUERY_CHARS) {
+            return trimmed;
+        }
+        return trimmed.substring(0, trimmed.offsetByCodePoints(0, MAX_QUERY_CHARS));
+    }
 
     public DeepSeekSearchAPI(FancyHelper plugin) {
         this.plugin = plugin;
@@ -58,10 +81,14 @@ public class DeepSeekSearchAPI {
         if (apiKey.isEmpty()) {
             return "DeepSeek 搜索未配置。请在 config.yml 中设置 deepseek.api_key";
         }
+        String normalizedQuery = normalizeQuery(query);
+        if (normalizedQuery == null) {
+            return "搜索词为空，请提供有效的搜索关键词。";
+        }
 
         try {
             JsonObject requestBody = new JsonObject();
-            requestBody.addProperty("query", query);
+            requestBody.addProperty("query", normalizedQuery);
             // count 影响 1-50，不影响单价；summary 字段是给模型读的长摘要，正文一般无需携带
             requestBody.addProperty("count", configManager.getDeepSeekSearchCount());
             requestBody.addProperty("need_content", configManager.isDeepSeekSearchNeedContent());
