@@ -116,6 +116,9 @@ public class CLIManager {
     private final Map<UUID, String> interruptedToolCalls = new ConcurrentHashMap<>();
     private final Map<UUID, RetryInfo> retryInfoMap = new ConcurrentHashMap<>();
     private final Map<UUID, StreamingHandler> activeStreamingHandlers = new ConcurrentHashMap<>();
+    // 单轮对话内"回复被截断→自动续写"已用次数（防模型反复写不完时无限续写烧 token，新消息入轮时清零）
+    private final Map<UUID, Integer> autoContinueCounts = new ConcurrentHashMap<>();
+    private static final int MAX_AUTO_CONTINUE = 2;
 
     // 会话历史持久化相关字段
     private final Map<String, String> generatedTitles = new ConcurrentHashMap<>(); // sessionUUID -> title
@@ -1805,6 +1808,7 @@ public class CLIManager {
         currentThinkingWords.remove(uuid);
         streamedOutputTokens.remove(uuid);
         roundOutputTokens.remove(uuid);
+        autoContinueCounts.remove(uuid);
     }
 
     public void switchMode(Player player, DialogueSession.Mode targetMode) {
@@ -2893,12 +2897,17 @@ public class CLIManager {
 
                 // 原生函数调用：流式响应中解析出的结构化 tool_calls（在 assistant 消息中渲染回文本）
                 List<NativeToolCall> nativeCalls = streamingHandler.getNativeToolCalls();
-                if (nativeCalls != null && !nativeCalls.isEmpty()) {
-                    session.addMessage("assistant", ToolRegistry.renderForHistory(response, nativeCalls), finalThought);
-                } else {
-                    session.addMessage("assistant", response, finalThought);
+                boolean hasNativeCalls = nativeCalls != null && !nativeCalls.isEmpty();
+                // 结束原因（此前流式日志写死 "stop"）：length = 达到 max_tokens/上下文上限被截断
+                String finishReason = streamingHandler.getFinishReason();
+                // 思考阶段就被打满时正文为空：这种空回复不进历史（无信息量，也无从续写）
+                boolean cutDuringThinking = streamingHandler.isTruncated() && response.trim().isEmpty() && !hasNativeCalls;
+                if (!cutDuringThinking) {
+                    session.addMessage("assistant",
+                            hasNativeCalls ? ToolRegistry.renderForHistory(response, nativeCalls) : response, finalThought);
                 }
-                session.logAIResponse(response + "\n\n[Streaming] Finish Reason: stop\n");
+                session.logAIResponse(response + "\n\n[Streaming] Finish Reason: "
+                        + (finishReason == null ? "unknown" : finishReason) + "\n");
 
                 if (!thoughtContent.isEmpty()) {
                     String modelName = plugin.getConfigManager().getCloudflareModel();
@@ -2963,9 +2972,13 @@ public class CLIManager {
                             roundOutputTokens.merge(uuid, streamedTotal, (a, b) -> a + b);
                         }
                         streamedOutputTokens.remove(uuid);
-                        checkTokenWarning(player, session);
-                        autoCompressContext(player, session);
-                        playFeedbackSound(player, "ai_complete");
+                        // 截断（length）等异常结束原因：可续写则自动续写，否则明确提示，不再静默当正常完成
+                        boolean takenOver = handleStreamFinishReason(player, session, response, finishReason);
+                        if (!takenOver) {
+                            checkTokenWarning(player, session);
+                            autoCompressContext(player, session);
+                            playFeedbackSound(player, "ai_complete");
+                        }
                     }
                 }
 
@@ -3187,6 +3200,7 @@ public class CLIManager {
         wordStartTimes.put(uuid, System.currentTimeMillis());
         currentThinkingWords.put(uuid, THINKING_WORDS[new Random().nextInt(THINKING_WORDS.length)]);
         streamedOutputTokens.remove(uuid);
+        autoContinueCounts.remove(uuid);
         roundOutputTokens.put(uuid, 0L);
 
         TextComponent playerMsg = new TextComponent(I18n.t("clim.ask.choice", message));
@@ -3586,12 +3600,9 @@ public class CLIManager {
             streamedOutputTokens.remove(uuid);
             executeTool(player, toolCall);
         } else {
-            // 检查响应是否被截断
-            if (aiResponse.isTruncated()) {
-                // 显示截断提示
-                player.sendMessage(I18n.t("clim.truncated"));
-                // 自动继续生成（streamedOutputTokens 不清除，延续到下一轮）
-                continueGeneration(player, session);
+            // 检查响应是否被截断（续写次数受限；思考阶段被截断、正文为空时只提示不续写）
+            if (aiResponse.isTruncated() && continueTruncated(player, session, content)) {
+                // 已转入自动续写（streamedOutputTokens 不清除，延续到下一轮）
             } else {
                 // 本轮输出完全结束：累积的流式 token 写回 session
                 Long streamedTotal = streamedOutputTokens.get(uuid);
@@ -3874,6 +3885,56 @@ public class CLIManager {
     /**
      * 继续生成被截断的响应
      */
+    /**
+     * 回复因达到长度上限被截断时的自动续写（流式与非流式共用）。
+     * 续写次数按"单轮对话"计，新消息入轮时清零；超过上限不再续写，避免模型反复写不完时无限循环。
+     *
+     * @param response 已生成的正文
+     * @return true 表示已转入续写（调用方跳过本轮的正常收尾）；false 表示不再续写，按正常完成处理
+     */
+    private boolean continueTruncated(Player player, DialogueSession session, String response) {
+        UUID uuid = player.getUniqueId();
+        if (response == null || response.trim().isEmpty()) {
+            // 思考阶段就被打满（DeepSeek 等思考模型实测：finish_reason=length 且正文为空）：
+            // 没有可展示的正文，无从续写，明确告知玩家而不是静默无输出
+            player.sendMessage(I18n.t("clim.stream.truncated_thinking"));
+            return false;
+        }
+        int count = autoContinueCounts.getOrDefault(uuid, 0);
+        if (count >= MAX_AUTO_CONTINUE) {
+            player.sendMessage(I18n.t("clim.stream.truncated_limit"));
+            return false;
+        }
+        autoContinueCounts.put(uuid, count + 1);
+        player.sendMessage(I18n.t("clim.truncated"));
+        continueGeneration(player, session);
+        return true;
+    }
+
+    /**
+     * 流式结束原因的兜底处理。此前流式路径不识别结束原因，输出被 max_tokens 截断、
+     * 被内容过滤或因上游资源不足中断时，都与正常完成无异（思考阶段被截断时正文为空，玩家什么都看不到）。
+     *
+     * @param finishReason 统一到 OpenAI 语义的结束原因，流未给出时为 null
+     * @return true 表示已转入自动续写（调用方跳过本轮的正常收尾）
+     */
+    private boolean handleStreamFinishReason(Player player, DialogueSession session, String response, String finishReason) {
+        if (finishReason == null || "stop".equals(finishReason)) {
+            return false;
+        }
+        if ("length".equals(finishReason)) {
+            return continueTruncated(player, session, response);
+        }
+        if ("content_filter".equals(finishReason)) {
+            player.sendMessage(I18n.t("clim.stream.content_filter"));
+        } else if ("insufficient_system_resource".equals(finishReason)) {
+            player.sendMessage(I18n.t("clim.stream.resource"));
+        } else {
+            plugin.getLogger().warning("[CLI] 未预期的流式结束原因: " + finishReason + "（玩家 " + player.getName() + "）");
+        }
+        return false;
+    }
+
     private void continueGeneration(Player player, DialogueSession session) {
         UUID uuid = player.getUniqueId();
         

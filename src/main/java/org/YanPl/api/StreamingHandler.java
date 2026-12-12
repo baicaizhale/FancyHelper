@@ -65,6 +65,10 @@ public class StreamingHandler {
     private long pendingUsageCacheHit = 0;   // 流中最后一次出现的 usage 缓存命中 token（DeepSeek 等提供）
     private long pendingUsageCacheMiss = 0;  // 流中最后一次出现的 usage 缓存未命中 token
     private boolean usageSeen = false;     // 本次流是否出现过非零 usage
+    // 本次流的结束原因，统一到 OpenAI 的 finish_reason 语义：
+    // stop / length（达到 max_tokens 或上下文上限）/ tool_calls / content_filter / insufficient_system_resource 等；
+    // 流未给出时为 null。此前流式路径不记录它，日志里写死 "stop"，输出被截断时上层无从得知。
+    private volatile String streamFinishReason = null;
 
     // 原生函数调用（Native Function Calling）累加器
     // 流式 tool_calls 跨多个 SSE delta 分片到达：id+name 在首个 delta，arguments 是后续 delta 的 JSON 片段
@@ -169,6 +173,27 @@ public class StreamingHandler {
     }
 
     /**
+     * 本次流的结束原因（统一到 OpenAI 的 finish_reason 语义）。
+     * length = 达到 max_tokens 或上下文上限被截断；content_filter = 被内容安全策略拦截；
+     * insufficient_system_resource = 上游推理资源不足被打断；流未给出时为 null。
+     */
+    public String getFinishReason() {
+        return streamFinishReason;
+    }
+
+    /** 本次流是否因达到长度上限被截断（finish_reason=length）。 */
+    public boolean isTruncated() {
+        return "length".equals(streamFinishReason);
+    }
+
+    /** 记录结束原因：三种协议各自的终止信号都归并到这里，后到的非空值覆盖。 */
+    private void recordFinishReason(String finishReason) {
+        if (finishReason != null && !finishReason.isEmpty()) {
+            streamFinishReason = finishReason;
+        }
+    }
+
+    /**
      * 思考结束回调是否已触发
      */
     public boolean hasReasoningCompleteFired() {
@@ -205,6 +230,7 @@ public class StreamingHandler {
             toolCallDetected = false;
             nativeToolAccum.clear();
             nativeToolCalls = List.of();
+            streamFinishReason = null;
 
             logger.info("[Stream] 流式输出已取消并清理资源");
         } catch (Exception e) {
@@ -236,6 +262,7 @@ public class StreamingHandler {
     public String processStream(HttpResponse<InputStream> response) throws IOException {
         nativeToolAccum.clear();
         nativeToolCalls = List.of();
+        streamFinishReason = null;
         StringBuilder fullText = new StringBuilder();
         StringBuilder nonSseFallback = new StringBuilder();  // 非SSE回退缓冲
         // 上次做思考循环重复检测时的思考内容长度：按 LOOP_CHECK_INTERVAL 节流重查
@@ -547,6 +574,7 @@ public class StreamingHandler {
                     // 流结束标记（finish_reason）chunk：无文本，不打印"无法提取"
                     if (choice.has("finish_reason") && !choice.get("finish_reason").isJsonNull()) {
                         hasControlData = true;
+                        recordFinishReason(choice.get("finish_reason").getAsString());
                     }
                     if (choice.has("delta") && choice.get("delta").isJsonObject()) {
                         var delta = choice.getAsJsonObject("delta");
@@ -664,6 +692,17 @@ public class StreamingHandler {
                                 pendingUsageOutput = ct;
                                 usageSeen = true;
                             }
+                        }
+                        // 结束原因：completed → stop；incomplete 按 incomplete_details.reason 映射
+                        // （max_output_tokens → length，content_filter → content_filter，其余原样）
+                        if ("response.incomplete".equals(type) && resp.has("incomplete_details")
+                                && resp.get("incomplete_details").isJsonObject()) {
+                            JsonObject details = resp.getAsJsonObject("incomplete_details");
+                            String reason = details.has("reason") && !details.get("reason").isJsonNull()
+                                    ? details.get("reason").getAsString() : "incomplete";
+                            recordFinishReason("max_output_tokens".equals(reason) ? "length" : reason);
+                        } else {
+                            recordFinishReason("response.incomplete".equals(type) ? "incomplete" : "stop");
                         }
                     }
                     return null;
@@ -850,6 +889,15 @@ public class StreamingHandler {
                 }
                 if ("message_delta".equals(type)) {
                     hasControlData = true;
+                    if (json.has("delta") && json.get("delta").isJsonObject()) {
+                        JsonObject delta = json.getAsJsonObject("delta");
+                        if (delta.has("stop_reason") && !delta.get("stop_reason").isJsonNull()) {
+                            // Anthropic 的 max_tokens 截断与 refusal（内容审核拒答）映射到 OpenAI 语义
+                            String stopReason = delta.get("stop_reason").getAsString();
+                            recordFinishReason("max_tokens".equals(stopReason) ? "length"
+                                    : "refusal".equals(stopReason) ? "content_filter" : stopReason);
+                        }
+                    }
                     if (json.has("usage") && json.get("usage").isJsonObject()) {
                         JsonObject usage = json.getAsJsonObject("usage");
                         if (usage.has("output_tokens") && !usage.get("output_tokens").isJsonNull()) {
