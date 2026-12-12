@@ -787,7 +787,13 @@ public class LLMClient {
     private AIResponse retryWithoutTools(String apiUrl, java.util.Map<String, String> headers, String requestBody, String failedBody,
                                          DialogueSession session) {
         try {
-            plugin.getLogger().warning("[AI] provider 拒绝原生函数调用（400/422），降级为文本协议重试...");
+            // 先把上游的错误原文留下：400 不一定是"不支持工具"，也可能是 reasoning_content 缺失之类的
+            // 请求格式问题。降级会把真实原因掩盖成一次静默的协议切换，不留原文事后无从排查。
+            String upstream = failedBody == null ? "" : failedBody.trim();
+            if (upstream.length() > 500) {
+                upstream = upstream.substring(0, 500) + "...";
+            }
+            plugin.getLogger().warning("[AI] provider 拒绝原生函数调用（400/422），降级为文本协议重试。上游错误: " + upstream);
             JsonObject bodyJson = gson.fromJson(requestBody, JsonObject.class);
             JsonObject noTools = stripTools(bodyJson);
             session.setNativeToolsDegraded(true);
