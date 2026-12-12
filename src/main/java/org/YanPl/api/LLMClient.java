@@ -324,6 +324,8 @@ public class LLMClient {
      * @param includeReasoningContent true 时把 assistant 消息的思考链作为 reasoning_content 回传。
      *                      DeepSeek V4 思考模式要求：带 tools 的请求必须逐字回传上一轮 reasoning_content，
      *                      否则返回 400。仅 OpenAI 直连路径开启，其他提供商未验证兼容性。
+     *                      没有思考链的 assistant 消息（问候语等）按需补空串占位，且每一轮都保留，
+     *                      保证各轮出站消息序列一致（上下文缓存前缀不被打断）。
      */
     private JsonArray buildMessagesArray(org.bukkit.entity.Player player, DialogueSession session,
                                          List<String> systemPrompts, boolean includeReasoningContent) {
@@ -384,6 +386,15 @@ public class LLMClient {
             }
         }
 
+        // 思考链占位：合成 assistant 消息（进入 CLI 的问候语、Plan Mode 通知）没有思考链。
+        // 官方 DeepSeek 思考模式要求回传 reasoning_content（带原生 tool_calls 的轮次缺失会 400），
+        // 实测空串占位同样被接受；通用 OpenAI 兼容端点只在本次请求已带真实思考链时才补占位，
+        // 避免给不认该字段的网关凭空多出一个字段。
+        boolean padReasoningContent = includeReasoningContent
+                && (plugin.getConfigManager().isDeepSeekAi()
+                    || historyCopy.stream().anyMatch(h -> "assistant".equalsIgnoreCase(h.getRole())
+                        && h.getThought() != null && !h.getThought().trim().isEmpty()));
+
         for (DialogueSession.Message msg : historyCopy) {
             String content = msg.getContent();
             String role = msg.getRole();
@@ -419,32 +430,17 @@ public class LLMClient {
                 String thought = msg.getThought();
                 if (thought != null && !thought.trim().isEmpty()) {
                     m.addProperty("reasoning_content", thought);
+                } else if (padReasoningContent) {
+                    m.addProperty("reasoning_content", "");
                 }
             }
             messagesArray.add(m);
         }
 
-        // DeepSeek V4 思考模式要求"上一轮 assistant"逐字回传 reasoning_content；
-        // 合成 assistant 消息（进入 CLI 的问候语、Plan Mode 通知）没有思考链，恰好成为
-        // 上一轮 assistant 时整个请求 400（实测新会话首轮必现）。这类消息只服务于玩家侧
-        // 展示，从出站请求摘除即可；仅处理后面还跟着 user 消息的（prefill 请求以
-        // assistant 结尾，是合法用法，不动）。
-        if (includeReasoningContent && messagesArray.size() > 1) {
-            for (int i = messagesArray.size() - 2; i >= 0; i--) {
-                JsonObject m = messagesArray.get(i).getAsJsonObject();
-                String role = m.get("role").getAsString();
-                if ("user".equalsIgnoreCase(role)) break;
-                if ("assistant".equalsIgnoreCase(role)) {
-                    if (!m.has("reasoning_content")) {
-                        messagesArray.remove(i);
-                        if (plugin.getConfigManager().isDebug()) {
-                            plugin.getLogger().info("[AI 请求] 已摘除末尾无思考链的合成 assistant 消息（思考模式回传要求）");
-                        }
-                    }
-                    break;
-                }
-            }
-        }
+        // 合成 assistant 消息每一轮都原样保留，不再摘除。此前只摘"末尾无思考链的那条"，
+        // 结果首轮出站是 [.., Continue, 用户消息]，后续轮次变成 [.., Continue, 欢迎语, 用户消息, ..]：
+        // 两轮前缀不一致，第二轮只能命中 system 部分（真实 API 实测丢 2 个缓存块，即 256 token）。
+        // 上游对"无思考链的纯文本 assistant"已不再返回 400；仍要求该字段的场景由上面的占位兜底。
 
         // 自动匹配技能的全文挂到当次请求最后一条 user 消息尾部（只影响本次请求，不写回历史）。
         // 位于历史之后：内容每轮变化也只占用本就新增的尾部，不会打断其前的上下文缓存。
