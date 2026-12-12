@@ -2274,7 +2274,7 @@ public class LLMClient {
             return chatStreamingWithFancyConsole(player, session, systemPrompts, streamingHandler, noThinking);
         }
         if (plugin.getConfigManager().isDeepSeekAi()) {
-            return chatStreamingWithDeepSeek(player, session, systemPrompts, streamingHandler);
+            return chatStreamingWithDeepSeek(player, session, systemPrompts, streamingHandler, noThinking);
         }
         if (plugin.getConfigManager().isAnthropicAi()) {
             return chatStreamingWithAnthropic(player, session, systemPrompts, streamingHandler);
@@ -2511,19 +2511,33 @@ public class LLMClient {
         }
     }
 
-    /** DeepSeek 流式对话（OpenAI 兼容流式，换官方端点与 deepseek 段配置） */
-    private String chatStreamingWithDeepSeek(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts, StreamingHandler streamingHandler) throws IOException {
+    /**
+     * DeepSeek 流式对话（OpenAI 兼容流式，换官方端点与 deepseek 段配置）
+     * @param disableThinking 思考循环降级重试时为 true：DeepSeek 上游思考模式默认开启，
+     *                        不显式传 thinking:disabled 就等于原样再试一遍
+     */
+    private String chatStreamingWithDeepSeek(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts, StreamingHandler streamingHandler,
+                                             boolean disableThinking) throws IOException {
         String apiKey = plugin.getConfigManager().getDeepSeekApiKey();
         if (apiKey == null || apiKey.isEmpty()) {
             throw new IOException("§zFancyHelper§b§r §7> §f请先在配置文件中设置 deepseek.api_key。");
         }
         return chatStreamingWithOpenAICompat(player, session, systemPrompts, streamingHandler,
                 "https://api.deepseek.com/chat/completions",
-                apiKey, plugin.getConfigManager().getDeepSeekModel());
+                apiKey, plugin.getConfigManager().getDeepSeekModel(), disableThinking);
     }
 
     private String chatStreamingWithOpenAICompat(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts, StreamingHandler streamingHandler,
                                                  String apiUrl, String apiKey, String model) throws IOException {
+        return chatStreamingWithOpenAICompat(player, session, systemPrompts, streamingHandler, apiUrl, apiKey, model, false);
+    }
+
+    /**
+     * @param disableThinking true 时请求体附加 thinking:{type:disabled}。仅 DeepSeek 官方端点的
+     *                        思考循环降级重试使用；通用 OpenAI 兼容端点不传，避免不认该字段的网关 400
+     */
+    private String chatStreamingWithOpenAICompat(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts, StreamingHandler streamingHandler,
+                                                 String apiUrl, String apiKey, String model, boolean disableThinking) throws IOException {
         if (apiKey == null || apiKey.isEmpty()) {
             throw new IOException("错误: 请先在配置文件中设置 openai.api_key。");
         }
@@ -2549,6 +2563,12 @@ public class LLMClient {
         bodyJson.addProperty("stream", true);
         attachTemperature(bodyJson);
         attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.CHAT_COMPLETIONS);
+        // DeepSeek 思考循环降级重试：显式关闭思考模式
+        if (disableThinking) {
+            JsonObject thinking = new JsonObject();
+            thinking.addProperty("type", "disabled");
+            bodyJson.add("thinking", thinking);
+        }
 
         if (model.contains("reasoner") || model.contains("o1") || model.contains("deepseek") || model.contains("qwen")) {
         }
