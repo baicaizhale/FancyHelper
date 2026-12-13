@@ -57,6 +57,10 @@ public class CLIManager {
     private final Set<UUID> planModePlayers = new HashSet<>();
     private final Set<UUID> pendingPlanContextClear = new HashSet<>();
     private final Set<UUID> pendingPlanStartMode = new HashSet<>();
+    /** 正在压缩上下文的玩家：压缩期间禁止继续聊天。
+     *  压缩任务在异步线程按旧快照生成摘要，期间追加的新消息既不在摘要里、
+     *  也不在保留区里，压缩结束后会被整段丢弃。 */
+    private final Set<UUID> compactingPlayers = ConcurrentHashMap.newKeySet();
     private final Map<UUID, PendingSmartAction> pendingSmartActions = new ConcurrentHashMap<>();
     private final Map<UUID, DialogueSession> sessions = new ConcurrentHashMap<>();
     private final Map<UUID, Boolean> isGenerating = new ConcurrentHashMap<>();
@@ -1234,9 +1238,24 @@ public class CLIManager {
      * @param player 玩家
      * @param sessionUUID 会话UUID
      */
+    /**
+     * 会话 ID 必须是标准 UUID。
+     * 该字符串会被直接拼进 sessions/&lt;玩家名&gt;/&lt;id&gt;.json 路径，若不校验，
+     * 构造 ../xxx 即可恢复/删除自己目录外的任意 json（含其他玩家的会话）。
+     */
+    public boolean isValidSessionId(String sessionId) {
+        return sessionId != null && sessionId.matches(
+                "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+    }
+
     public void resumeSession(Player player, String sessionUUID) {
         UUID playerUUID = player.getUniqueId();
         String playerName = player.getName();
+
+        if (!isValidSessionId(sessionUUID)) {
+            player.sendMessage(I18n.t("cli.resume.invalid.id"));
+            return;
+        }
 
         try {
             // 读取会话文件
@@ -1327,6 +1346,10 @@ public class CLIManager {
      * @param sessionUUID 会话UUID
      */
     public synchronized void deleteSession(UUID playerUUID, String sessionUUID) {
+        if (!isValidSessionId(sessionUUID)) {
+            plugin.getLogger().warning("[CLI] 拒绝删除非法会话 ID: " + sessionUUID);
+            return;
+        }
         try {
             // 获取玩家名
             Player player = Bukkit.getPlayer(playerUUID);
@@ -1799,6 +1822,9 @@ public class CLIManager {
         pendingYoloAgreementPlayers.remove(uuid);
         pendingPlanContextClear.remove(uuid);
         pendingPlanStartMode.remove(uuid);
+        // 退出时解除压缩拦截：在途压缩任务完成时会因会话身份不符直接 return，
+        // 若不在这里清掉，玩家重新进入后会被"压缩中"提示挡住（直到任务结束）
+        compactingPlayers.remove(uuid);
         sessions.remove(uuid);
         isGenerating.remove(uuid);
         generationStates.remove(uuid);
@@ -2284,6 +2310,9 @@ public class CLIManager {
             isGenerating.put(uuid, false);
             generationStates.put(uuid, GenerationStatus.CANCELLED);
             generationStartTimes.put(uuid, System.currentTimeMillis());
+            // 与 SMART 拒绝路径（handleSmartDeny）对齐：取消同样要作为工具结果回灌模型，
+            // 否则模型永远等不到该工具的反馈，对话静默挂起，玩家只能再发一条消息续命。
+            feedbackToAI(player, "#error: 用户取消了该命令。");
         }
     }
 
@@ -2378,6 +2407,13 @@ public class CLIManager {
         if (plugin.getInitWizardManager() != null
                 && plugin.getInitWizardManager().isActive(player)) {
             return plugin.getInitWizardManager().handleChat(player, message);
+        }
+
+        // 压缩期间禁止继续聊天：压缩在异步线程按旧快照生成摘要，期间新追加的
+        // 消息既不在摘要里也不在保留区里，压缩完成后会被整段丢弃。
+        if (compactingPlayers.contains(uuid)) {
+            player.sendMessage(I18n.t("clim.compact.busy"));
+            return true;
         }
 
         // 如果玩家在等待协议同意
@@ -4044,17 +4080,30 @@ public class CLIManager {
             plugin.getLogger().info("[CLI] 触发自动压缩 - Token: " + estimatedTokens + "/" + maxTokens + ", 压缩 " + oldCount + " 条旧消息");
         }
 
+        // 压缩期间禁止玩家继续聊天：本任务按当前快照生成摘要，期间追加的新消息
+        // 既不会被摘要覆盖、也不在保留区里，替换历史时会被整段丢弃。
+        UUID compactUuid = player.getUniqueId();
+        compactingPlayers.add(compactUuid);
+
         // 异步执行压缩，不阻塞主线程
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
-            try {
+        try {
+            Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                java.util.concurrent.atomic.AtomicBoolean handoffToMainThread =
+                        new java.util.concurrent.atomic.AtomicBoolean(false);
+                try {
                 // 检查是否有之前的压缩摘要
                 boolean hasOldSummary = false;
                 String oldSummaryText = null;
                 if (oldCount > 0) {
                     DialogueSession.Message first = session.getHistory().get(0);
-                    if ("system".equals(first.getRole()) && first.getContent() != null
+                    boolean isNewSummary = DialogueSession.ROLE_COMPACT_SUMMARY.equals(first.getRole())
+                            && first.getContent() != null && !first.getContent().isEmpty();
+                    // 兼容旧存档：修复前摘要以 system 角色入档（出站被过滤，模型从未见过）。
+                    // 迁移路径：旧格式摘要仍按旧逻辑折叠进新摘要，新摘要落盘后即为新角色。
+                    boolean isLegacySummary = "system".equals(first.getRole()) && first.getContent() != null
                             && !first.getContent().isEmpty()
-                            && !first.getContent().startsWith("[Skill Reference:")) {
+                            && !first.getContent().startsWith("[Skill Reference:");
+                    if (isNewSummary || isLegacySummary) {
                         hasOldSummary = true;
                         oldSummaryText = first.getContent().length() > 300 ? first.getContent().substring(0, 300) + "..." : first.getContent();
                     }
@@ -4122,84 +4171,100 @@ public class CLIManager {
 
                 // 在主线程中替换历史
                 Bukkit.getScheduler().runTask(plugin, () -> {
-                    if (!plugin.isEnabled() || !player.isOnline()) return;
-                    DialogueSession currentSession = sessions.get(player.getUniqueId());
-                    if (currentSession == null || currentSession != session) return;
-
-                    // 尝试解析 JSON，失败则用原始文本
-                    String compactText;
-                    boolean jsonParseSuccess = false;
                     try {
-                        Gson gson = new Gson();
-                        JsonObject json = gson.fromJson(summary.trim(), JsonObject.class);
-                        StringBuilder pretty = new StringBuilder();
-                        if (json.has("summary")) pretty.append(json.get("summary").getAsString()).append("\n");
-                        if (json.has("needs")) {
-                            JsonArray arr = json.getAsJsonArray("needs");
-                            if (arr.size() > 0) {
-                                pretty.append("Needs:\n");
-                                for (int i = 0; i < arr.size(); i++) pretty.append("- ").append(arr.get(i).getAsString()).append("\n");
+                        if (!plugin.isEnabled() || !player.isOnline()) return;
+                        DialogueSession currentSession = sessions.get(player.getUniqueId());
+                        if (currentSession == null || currentSession != session) return;
+
+                        // 尝试解析 JSON，失败则用原始文本
+                        String compactText;
+                        boolean jsonParseSuccess = false;
+                        try {
+                            Gson gson = new Gson();
+                            JsonObject json = gson.fromJson(summary.trim(), JsonObject.class);
+                            StringBuilder pretty = new StringBuilder();
+                            if (json.has("summary")) pretty.append(json.get("summary").getAsString()).append("\n");
+                            if (json.has("needs")) {
+                                JsonArray arr = json.getAsJsonArray("needs");
+                                if (arr.size() > 0) {
+                                    pretty.append("Needs:\n");
+                                    for (int i = 0; i < arr.size(); i++) pretty.append("- ").append(arr.get(i).getAsString()).append("\n");
+                                }
                             }
-                        }
-                        if (json.has("done")) {
-                            JsonArray arr = json.getAsJsonArray("done");
-                            if (arr.size() > 0) {
-                                pretty.append("Done:\n");
-                                for (int i = 0; i < arr.size(); i++) pretty.append("- ").append(arr.get(i).getAsString()).append("\n");
+                            if (json.has("done")) {
+                                JsonArray arr = json.getAsJsonArray("done");
+                                if (arr.size() > 0) {
+                                    pretty.append("Done:\n");
+                                    for (int i = 0; i < arr.size(); i++) pretty.append("- ").append(arr.get(i).getAsString()).append("\n");
+                                }
                             }
-                        }
-                        if (json.has("pending")) {
-                            JsonArray arr = json.getAsJsonArray("pending");
-                            if (arr.size() > 0) {
-                                pretty.append("Pending:\n");
-                                for (int i = 0; i < arr.size(); i++) pretty.append("- ").append(arr.get(i).getAsString()).append("\n");
+                            if (json.has("pending")) {
+                                JsonArray arr = json.getAsJsonArray("pending");
+                                if (arr.size() > 0) {
+                                    pretty.append("Pending:\n");
+                                    for (int i = 0; i < arr.size(); i++) pretty.append("- ").append(arr.get(i).getAsString()).append("\n");
+                                }
                             }
+                            compactText = pretty.toString().trim();
+                            jsonParseSuccess = true;
+                        } catch (Exception e) {
+                            compactText = summary.trim();
                         }
-                        compactText = pretty.toString().trim();
-                        jsonParseSuccess = true;
-                    } catch (Exception e) {
-                        compactText = summary.trim();
-                    }
 
-                    if (plugin.getConfigManager().isDebug()) {
-                        plugin.getLogger().info("[CLI] JSON 解析" + (jsonParseSuccess ? "成功" : "失败，使用原始文本") + ", 最终摘要长度: " + compactText.length());
-                    }
+                        if (plugin.getConfigManager().isDebug()) {
+                            plugin.getLogger().info("[CLI] JSON 解析" + (jsonParseSuccess ? "成功" : "失败，使用原始文本") + ", 最终摘要长度: " + compactText.length());
+                        }
 
-                    List<DialogueSession.Message> newHistory = new ArrayList<>();
-                    newHistory.add(new DialogueSession.Message("system", compactText));
-                    int startIdx = Math.max(0, session.getHistory().size() - keepRecent);
-                    for (int i = startIdx; i < session.getHistory().size(); i++) {
-                        newHistory.add(session.getHistory().get(i));
-                    }
+                        List<DialogueSession.Message> newHistory = new ArrayList<>();
+                        newHistory.add(new DialogueSession.Message(DialogueSession.ROLE_COMPACT_SUMMARY, compactText));
+                        int startIdx = Math.max(0, session.getHistory().size() - keepRecent);
+                        for (int i = startIdx; i < session.getHistory().size(); i++) {
+                            newHistory.add(session.getHistory().get(i));
+                        }
 
-                    session.replaceHistory(newHistory);
+                        session.replaceHistory(newHistory);
 
-                    // 异步保存到磁存
-                    UUID uuid = player.getUniqueId();
-                    Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
-                        saveSessionToHistory(uuid, session);
-                    });
+                        // 异步保存到磁存
+                        UUID uuid = player.getUniqueId();
+                        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                            saveSessionToHistory(uuid, session);
+                        });
 
-                    player.sendMessage(ColorUtil.translateCustomColors(
-                            "§zFancyHelper§b§r §7> §f上下文已压缩，保留了最近 " + keepRecent + " 条对话"));
+                        player.sendMessage(ColorUtil.translateCustomColors(
+                                "§zFancyHelper§b§r §7> §f上下文已压缩，保留了最近 " + keepRecent + " 条对话"));
 
-                    if (plugin.getConfigManager().isDebug()) {
-                        String historyPreview = session.getHistory().stream()
-                            .limit(1)
-                            .map(m -> m.getContent())
-                            .filter(c -> c != null)
-                            .findFirst().orElse("");
-                        if (historyPreview.length() > 300) historyPreview = historyPreview.substring(0, 300) + "...";
-                        plugin.getLogger().info("[CLI] 自动压缩完成 - 新历史大小: " + session.getHistory().size() + " 条, 首条摘要:\n" + historyPreview);
+                        if (plugin.getConfigManager().isDebug()) {
+                            String historyPreview = session.getHistory().stream()
+                                .limit(1)
+                                .map(m -> m.getContent())
+                                .filter(c -> c != null)
+                                .findFirst().orElse("");
+                            if (historyPreview.length() > 300) historyPreview = historyPreview.substring(0, 300) + "...";
+                            plugin.getLogger().info("[CLI] 自动压缩完成 - 新历史大小: " + session.getHistory().size() + " 条, 首条摘要:\n" + historyPreview);
+                        }
+                    } finally {
+                        // 无论成功、提前 return 还是异常，都解除聊天拦截
+                        compactingPlayers.remove(compactUuid);
                     }
                 });
+                handoffToMainThread.set(true);
             } catch (Exception e) {
                 plugin.getLogger().warning("[CLI] 自动压缩失败: " + e.getMessage());
                 if (plugin.getConfigManager().isDebug()) {
                     e.printStackTrace();
                 }
+            } finally {
+                // 异常 / 空摘要提前返回 / 主线程任务调度失败时自行解除拦截；
+                // 成功交接后由主线程任务的 finally 负责解除
+                if (!handoffToMainThread.get()) {
+                    compactingPlayers.remove(compactUuid);
+                }
             }
-        });
+            });
+        } catch (Exception scheduleFailure) {
+            compactingPlayers.remove(compactUuid);
+            plugin.getLogger().warning("[CLI] 无法调度上下文压缩任务: " + scheduleFailure.getMessage());
+        }
     }
 
     /**
@@ -4943,10 +5008,34 @@ public class CLIManager {
      * 串行批量执行器（批次屏障）：
      * 1. 队列非空 → 串行执行下一个工具（不重入模型）。
      * 2. 队列耗尽 → 合并全部结果，一次真实模型重入。
+     * <p>
+     * 线程约定：批次推进必须在主线程（executeTool 走 Bukkit API）。打字类回复
+     * （#ask 打字回答 / 批次确认打 y / 打 n 取消）从异步聊天线程进入本方法，
+     * 此前此处直接 return：反馈已进 pendingToolResults 队列却无人消费 → 批次
+     * 永久冻结，且看门狗只查 EXECUTING_TOOL 状态（等确认/等选择时不触发），
+     * 玩家只能 /cli new 逃生。现改为调度回主线程推进，而不是丢弃。
      */
     private void executeNativeBatch(Player player, DialogueSession session) {
         UUID uuid = player.getUniqueId();
-        if (!Bukkit.isPrimaryThread() || !plugin.isEnabled()) {
+        if (!Bukkit.isPrimaryThread()) {
+            if (!plugin.isEnabled()) {
+                return;
+            }
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (!plugin.isEnabled() || !player.isOnline()) {
+                    return;
+                }
+                // 会话已退出/重建（引用不同）或批次已被超时兜底终结时不再推进：
+                // 避免对旧会话执行工具，或与 forceFinalizeBatch 双重重入模型
+                DialogueSession current = sessions.get(player.getUniqueId());
+                if (current == null || current != session || !session.isBatchInProgress()) {
+                    return;
+                }
+                executeNativeBatch(player, session);
+            });
+            return;
+        }
+        if (!plugin.isEnabled()) {
             return;
         }
 
@@ -5004,26 +5093,46 @@ public class CLIManager {
      * @param s2 字符串2
      * @return 相似度 (0.0 - 1.0)
      */
+    /**
+     * 相似度比较的最大字符数。工具参数可达数 MB（如 #write 的全文内容），
+     * 全量比较既要建 len1×len2 的 int 矩阵（两条 2MB 参数 ≈ 16TB，主线程直接
+     * OOM 崩服），CPU 也是平方级。反死循环场景比较的是连续工具调用，
+     * 路径/命令位于参数头部，前缀已足够判定。
+     */
+    private static final int SIMILARITY_MAX_COMPARE_CHARS = 1024;
+
     private double calculateSimilarity(String s1, String s2) {
         if (s1 == null || s2 == null) return 0.0;
         if (s1.equals(s2)) return 1.0;
         if (s1.isEmpty() || s2.isEmpty()) return 0.0;
 
-        int len1 = s1.length();
-        int len2 = s2.length();
-        int[][] dp = new int[len1 + 1][len2 + 1];
-
-        for (int i = 0; i <= len1; i++) dp[i][0] = i;
-        for (int j = 0; j <= len2; j++) dp[0][j] = j;
-
-        for (int i = 1; i <= len1; i++) {
-            for (int j = 1; j <= len2; j++) {
-                int cost = (s1.charAt(i - 1) == s2.charAt(j - 1)) ? 0 : 1;
-                dp[i][j] = Math.min(Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1), dp[i - 1][j - 1] + cost);
-            }
+        // 防爆护栏（2026-11-14 审计 P0）：完整工具参数不再参与全量比较，只比前缀
+        if (s1.length() > SIMILARITY_MAX_COMPARE_CHARS) {
+            s1 = s1.substring(0, SIMILARITY_MAX_COMPARE_CHARS);
+        }
+        if (s2.length() > SIMILARITY_MAX_COMPARE_CHARS) {
+            s2 = s2.substring(0, SIMILARITY_MAX_COMPARE_CHARS);
         }
 
-        int distance = dp[len1][len2];
+        int len1 = s1.length();
+        int len2 = s2.length();
+        // 滚动两行代替全量矩阵：内存 O(len2) 而非 O(len1×len2)，结果与全量矩阵一致
+        int[] prev = new int[len2 + 1];
+        int[] curr = new int[len2 + 1];
+        for (int j = 0; j <= len2; j++) prev[j] = j;
+
+        for (int i = 1; i <= len1; i++) {
+            curr[0] = i;
+            for (int j = 1; j <= len2; j++) {
+                int cost = (s1.charAt(i - 1) == s2.charAt(j - 1)) ? 0 : 1;
+                curr[j] = Math.min(Math.min(prev[j] + 1, curr[j - 1] + 1), prev[j - 1] + cost);
+            }
+            int[] tmp = prev;
+            prev = curr;
+            curr = tmp;
+        }
+
+        int distance = prev[len2];
         return 1.0 - ((double) distance / Math.max(len1, len2));
     }
 

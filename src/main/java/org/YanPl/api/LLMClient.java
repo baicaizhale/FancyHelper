@@ -388,7 +388,9 @@ public class LLMClient {
         // 的非法序列。若最后一条 system 后首条历史不是 user，垫一条 user 占位兜底（不写回 history）。
         if (!historyCopy.isEmpty()) {
             String firstRole = historyCopy.get(0).getRole();
-            if (firstRole != null && !"user".equalsIgnoreCase(firstRole.trim())) {
+            // 压缩摘要出站时以 user 角色发出（见下方过滤段），不需要垫占位
+            if (firstRole != null && !"user".equalsIgnoreCase(firstRole.trim())
+                    && !DialogueSession.ROLE_COMPACT_SUMMARY.equalsIgnoreCase(firstRole.trim())) {
                 JsonObject placeholder = new JsonObject();
                 placeholder.addProperty("role", "user");
                 placeholder.addProperty("content", "Continue");
@@ -429,7 +431,8 @@ public class LLMClient {
                 continue;
             }
 
-            if ("system".equalsIgnoreCase(role)) {
+            boolean isCompactSummary = DialogueSession.ROLE_COMPACT_SUMMARY.equalsIgnoreCase(role);
+            if ("system".equalsIgnoreCase(role) && !isCompactSummary) {
                 if (plugin.getConfigManager().isDebug()) {
                     plugin.getLogger().info("[AI 请求] 跳过重复的 system 消息");
                 }
@@ -437,8 +440,17 @@ public class LLMClient {
             }
 
             JsonObject m = new JsonObject();
-            m.addProperty("role", role);
-            m.addProperty("content", content);
+            if (isCompactSummary) {
+                // 压缩摘要出站：此前摘要以 system 角色入档后被上面的过滤整条跳过，
+                // 模型从未收到过摘要（压缩等于白做）。以 user 角色、带说明包装发出，
+                // 同时规避"system 只能是第一条且必须紧跟 user"的严格网关（reka-flash 等）。
+                m.addProperty("role", "user");
+                m.addProperty("content", "[系统提示] 以下是本次会话较早对话的压缩摘要（系统自动生成），"
+                        + "供你保持上下文连续性：\n" + content);
+            } else {
+                m.addProperty("role", role);
+                m.addProperty("content", content);
+            }
             if (includeReasoningContent && "assistant".equalsIgnoreCase(role)) {
                 String thought = msg.getThought();
                 if (thought != null && !thought.trim().isEmpty()) {
@@ -2530,30 +2542,28 @@ public class LLMClient {
         }
     }
 
-    /**
-     * DeepSeek 流式对话（OpenAI 兼容流式，换官方端点与 deepseek 段配置）
-     * @param disableThinking 思考循环降级重试时为 true：DeepSeek 上游思考模式默认开启，
-     *                        不显式传 thinking:disabled 就等于原样再试一遍
-     */
-    private String chatStreamingWithDeepSeek(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts, StreamingHandler streamingHandler,
-                                             boolean disableThinking) throws IOException {
+    /** DeepSeek 流式对话（OpenAI 兼容流式，换官方端点与 deepseek 段配置） */
+    private String chatStreamingWithDeepSeek(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts, StreamingHandler streamingHandler, boolean noThinking) throws IOException {
         String apiKey = plugin.getConfigManager().getDeepSeekApiKey();
         if (apiKey == null || apiKey.isEmpty()) {
             throw new IOException("§zFancyHelper§b§r §7> §f请先设置 DeepSeek API Key（游戏内执行 /fancy init，或在 config.yml 填写 deepseek.api_key）。");
         }
         return chatStreamingWithOpenAICompat(player, session, systemPrompts, streamingHandler,
                 "https://api.deepseek.com/chat/completions",
-                apiKey, plugin.getConfigManager().getDeepSeekModel(), disableThinking);
+                apiKey, plugin.getConfigManager().getDeepSeekModel(), noThinking);
     }
 
     private String chatStreamingWithOpenAICompat(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts, StreamingHandler streamingHandler,
                                                  String apiUrl, String apiKey, String model) throws IOException {
-        return chatStreamingWithOpenAICompat(player, session, systemPrompts, streamingHandler, apiUrl, apiKey, model, false);
+        return chatStreamingWithOpenAICompat(player, session, systemPrompts, streamingHandler,
+                apiUrl, apiKey, model, false);
     }
 
     /**
-     * @param disableThinking true 时请求体附加 thinking:{type:disabled}。仅 DeepSeek 官方端点的
-     *                        思考循环降级重试使用；通用 OpenAI 兼容端点不传，避免不认该字段的网关 400
+     * @param disableThinking 思考循环降级重试的第 3 档：DeepSeek 官方通过
+     *                        {@code "thinking": {"type": "disabled"}} 关闭思考模式
+     *                        （https://api-docs.deepseek.com/zh-cn/guides/thinking_mode）。
+     *                        此前该标志在 provider 分发处被丢弃，降级轮与上一轮完全相同。
      */
     private String chatStreamingWithOpenAICompat(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts, StreamingHandler streamingHandler,
                                                  String apiUrl, String apiKey, String model, boolean disableThinking) throws IOException {
@@ -2582,14 +2592,11 @@ public class LLMClient {
         bodyJson.addProperty("stream", true);
         attachTemperature(bodyJson);
         attachNativeTools(bodyJson, player, session, model, org.YanPl.manager.ToolRegistry.ToolFormat.CHAT_COMPLETIONS);
-        // DeepSeek 思考循环降级重试：显式关闭思考模式
         if (disableThinking) {
+            // 第 3 档降级：关闭思考，让循环的「内心戏」不再续命
             JsonObject thinking = new JsonObject();
             thinking.addProperty("type", "disabled");
             bodyJson.add("thinking", thinking);
-        }
-
-        if (model.contains("reasoner") || model.contains("o1") || model.contains("deepseek") || model.contains("qwen")) {
         }
 
         String bodyString = gson.toJson(bodyJson);
@@ -2708,7 +2715,10 @@ public class LLMClient {
                 JsonObject responseJson = gson.fromJson(response.body(), JsonObject.class);
                 AIResponse aiResponse = responseParser.parseResponse(responseJson);
                 String fullText = aiResponse != null ? aiResponse.getContent() : "";
-                streamingHandler.feedCompletedText(fullText);
+                // 非流式回放必须把结构化 tool_calls 一并交给 handler：下游只从
+                // getNativeToolCalls() 取调用，只回放正文会让工具调用静默丢失
+                streamingHandler.feedCompletedResponse(fullText,
+                        aiResponse != null ? aiResponse.getToolCalls() : null);
                 return fullText;
             }
 
