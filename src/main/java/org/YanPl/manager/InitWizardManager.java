@@ -41,6 +41,7 @@ public class InitWizardManager {
 
     private static final String CF_GUIDE_URL = "https://blog.baicaizhale.top/post/create-cf-key-for-fhai";
     private static final String OPENAI_EXAMPLE_URL = "https://api.deepseek.com/chat/completions";
+    private static final String ANTHROPIC_EXAMPLE_URL = "https://api.anthropic.com";
     private static final String DS_PRICING_URL = "https://api-docs.deepseek.com/zh-cn/quick_start/pricing#%E7%BD%91%E9%A1%B5%E6%90%9C%E7%B4%A2%E4%B8%8E%E6%8A%93%E5%8F%96%E4%BB%B7%E6%A0%BC";
     /** 模型列表分页大小 */
     private static final int MODELS_PAGE_SIZE = 8;
@@ -48,6 +49,16 @@ public class InitWizardManager {
     private static final long SESSION_TIMEOUT_MS = 10 * 60 * 1000L;
     /** 总步骤数（语言/AI/搜索/抓取 + 猫娘/错误上报/统计/自动升级） */
     private static final int TOTAL_STEPS = 8;
+
+    /** 统计上报走 FancyConsole 源站：服务停运时不问这一步，总步数与后面步骤的序号各减一 */
+    private static int totalSteps() {
+        return ConfigManager.FANCY_CONSOLE_ENABLED ? TOTAL_STEPS : TOTAL_STEPS - 1;
+    }
+
+    /** 卡片上显示的步骤序号：跳过统计那一步后，自动升级由第 8 步变为第 7 步 */
+    private static int displayNumberOf(Step step) {
+        return step == Step.UPGRADE ? totalSteps() : step.displayNumber;
+    }
 
     private final FancyHelper plugin;
     private final Map<UUID, WizardSession> sessions = new ConcurrentHashMap<>();
@@ -95,7 +106,8 @@ public class InitWizardManager {
      * 注册与 AI 提供商解耦：注册了也可以选 OpenAI/Cloudflare（此时 Fancy 搜索仍可用）。
      */
     private enum ProviderSub {
-        REGISTER_ASK, CHOOSE, FANCY_KEY, DS_KEY, OPENAI_URL, OPENAI_KEY, OPENAI_NET_RETRY, OPENAI_MODELS, OPENAI_MANUAL_MODEL, CF_KEY
+        REGISTER_ASK, CHOOSE, FANCY_KEY, DS_KEY, OPENAI_URL, OPENAI_KEY, OPENAI_NET_RETRY, OPENAI_MODELS, OPENAI_MANUAL_MODEL, CF_KEY,
+        ANTHROPIC_URL, ANTHROPIC_KEY, ANTHROPIC_MODEL
     }
 
     /**
@@ -116,7 +128,8 @@ public class InitWizardManager {
     private static class WizardSession {
         Step step = Step.LANG;
         // 初始子状态是"是否注册 FancyConsole"询问（2a），答完才进 CHOOSE 选 AI 提供商（2b）
-        ProviderSub providerSub = ProviderSub.REGISTER_ASK;
+        // FancyConsole 服务停运时不询问注册，直接选 AI 提供商（BYOK）
+        ProviderSub providerSub = ConfigManager.FANCY_CONSOLE_ENABLED ? ProviderSub.REGISTER_ASK : ProviderSub.CHOOSE;
         SearchSub searchSub = SearchSub.CHOOSE;
         long expiry = System.currentTimeMillis() + SESSION_TIMEOUT_MS;
 
@@ -216,7 +229,9 @@ public class InitWizardManager {
             case MEOW:
                 return handleAdvanced(player, session, input, "meow", Step.REPORT);
             case REPORT:
-                return handleAdvanced(player, session, input, "auto_report", Step.STATS);
+                // 统计上报服务已停运时不再问，直接进下一步
+                return handleAdvanced(player, session, input, "auto_report",
+                        ConfigManager.FANCY_CONSOLE_ENABLED ? Step.STATS : Step.UPGRADE);
             case STATS:
                 return handleAdvanced(player, session, input, "stats_report", Step.UPGRADE);
             case UPGRADE:
@@ -305,6 +320,10 @@ public class InitWizardManager {
                     session.providerLabel = I18n.t("wizard.provider.3");
                     session.providerSub = ProviderSub.CF_KEY;
                     renderCfKey(player);
+                } else if (lower.equals("4") || lower.equals("anthropic") || lower.equals("claude")) {
+                    session.providerLabel = I18n.t("wizard.provider.4");
+                    session.providerSub = ProviderSub.ANTHROPIC_URL;
+                    renderAnthropicUrl(player);
                 } else {
                     player.sendMessage(I18n.t("wizard.invalid.input", input));
                 }
@@ -327,6 +346,12 @@ public class InitWizardManager {
                 return true;
             case CF_KEY:
                 return handleCfKeyInput(player, session, input);
+            case ANTHROPIC_URL:
+                return handleAnthropicUrl(player, session, input);
+            case ANTHROPIC_KEY:
+                return handleAnthropicKey(player, session, input);
+            case ANTHROPIC_MODEL:
+                return handleAnthropicModel(player, session, input);
             default:
                 return true;
         }
@@ -597,6 +622,77 @@ public class InitWizardManager {
         goTo(player, session, Step.SEARCH);
     }
 
+    // ============================================================
+    //  Anthropic Messages 协议流程：URL → Key → 手动输模型（不做模型列表拉取，
+    //  Anthropic 协议网关的 /v1/models 返回形态不一，直接手填最稳）
+    // ============================================================
+
+    private boolean handleAnthropicUrl(Player player, WizardSession session, String input) {
+        String lower = input.toLowerCase();
+        String url;
+        if (lower.equals("yes")) {
+            url = ANTHROPIC_EXAMPLE_URL;
+        } else {
+            url = input;
+            if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+                player.sendMessage(I18n.t("wizard.anthropic.url.invalid"));
+                return true;
+            }
+        }
+        session.openAiUrl = url.trim();
+        session.providerSub = ProviderSub.ANTHROPIC_KEY;
+        renderAnthropicKey(player);
+        return true;
+    }
+
+    private boolean handleAnthropicKey(Player player, WizardSession session, String input) {
+        if (input.isEmpty() || input.toLowerCase().startsWith("/") || input.equalsIgnoreCase("yes")) {
+            player.sendMessage(I18n.t("wizard.invalid.input", input));
+            return true;
+        }
+        session.openAiKey = input.trim();
+        session.providerSub = ProviderSub.ANTHROPIC_MODEL;
+        renderAnthropicModel(player);
+        return true;
+    }
+
+    private boolean handleAnthropicModel(Player player, WizardSession session, String input) {
+        String trimmed = input.trim();
+        if (trimmed.isEmpty() || trimmed.toLowerCase().startsWith("/")) {
+            player.sendMessage(I18n.t("wizard.invalid.input", input));
+            return true;
+        }
+        ConfigManager cm = plugin.getConfigManager();
+        cm.set("provider.ai", "anthropic");
+        cm.set("anthropic.api_url", session.openAiUrl);
+        cm.set("anthropic.api_key", session.openAiKey);
+        cm.set("anthropic.model", trimmed);
+        player.sendMessage(I18n.t("wizard.anthropic.saved", trimmed));
+        session.providerSub = ProviderSub.CHOOSE;
+        goTo(player, session, Step.SEARCH);
+        return true;
+    }
+
+    private void renderAnthropicUrl(Player player) {
+        sendCardTop(player, Step.PROVIDER);
+        player.sendMessage(I18n.t("wizard.anthropic.url.question"));
+        player.sendMessage(I18n.t("wizard.anthropic.url.example"));
+        player.sendMessage(I18n.t("wizard.anthropic.url.useexample"));
+        sendCardFooter(player, false);
+    }
+
+    private void renderAnthropicKey(Player player) {
+        sendCardTop(player, Step.PROVIDER);
+        player.sendMessage(I18n.t("wizard.anthropic.key.question"));
+        sendCardFooter(player, false);
+    }
+
+    private void renderAnthropicModel(Player player) {
+        sendCardTop(player, Step.PROVIDER);
+        player.sendMessage(I18n.t("wizard.anthropic.model.question"));
+        sendCardFooter(player, false);
+    }
+
     private boolean handleCfKeyInput(Player player, WizardSession session, String input) {
         String lower = input.toLowerCase();
         if (lower.equals("skip")) {
@@ -682,6 +778,12 @@ public class InitWizardManager {
             }
             case CHOOSE: {
                 if (lower.equals("1") || lower.equals("fancy")) {
+                    if (!ConfigManager.FANCY_CONSOLE_ENABLED) {
+                        // FancyConsole 服务停运：选项未展示，按无效输入处理
+                        player.sendMessage(I18n.t("wizard.invalid.input", input));
+                        renderSearch(player, session);
+                        return true;
+                    }
                     if (session.declinedFancy) {
                         // 选项已画删除线，这里兜底拦截直接打字输入的情况
                         player.sendMessage(I18n.t("wizard.fancyreg.needregister"));
@@ -909,7 +1011,7 @@ public class InitWizardManager {
     private void renderProviderChoose(Player player, WizardSession session) {
         sendCardTop(player, Step.PROVIDER);
         player.sendMessage(I18n.t("wizard.provider.question"));
-        if (plugin.getFancyConsoleManager().hasApiKey()) {
+        if (ConfigManager.FANCY_CONSOLE_ENABLED && plugin.getFancyConsoleManager().hasApiKey()) {
             player.sendMessage(I18n.t("wizard.fancyreg.note.bound"));
         }
         player.sendMessage("");
@@ -919,6 +1021,8 @@ public class InitWizardManager {
                 "/cli select 2", I18n.t("wizard.option.hint")));
         player.spigot().sendMessage(clickable(" §x[3] §f" + I18n.t("wizard.provider.3") + providerDescSuffix("wizard.provider.3.desc"),
                 "/cli select 3", I18n.t("wizard.option.hint")));
+        player.spigot().sendMessage(clickable(" §x[4] §f" + I18n.t("wizard.provider.4") + providerDescSuffix("wizard.provider.4.desc"),
+                "/cli select 4", I18n.t("wizard.option.hint")));
         sendCardFooter(player, false);
     }
 
@@ -1050,10 +1154,11 @@ public class InitWizardManager {
         sendCardTop(player, Step.SEARCH);
         player.sendMessage(I18n.t("wizard.search.question"));
         player.sendMessage("");
-        if (!session.declinedFancy) {
+        // FancyConsole 服务停运时两个分支都不展示 Fancy 搜索
+        if (ConfigManager.FANCY_CONSOLE_ENABLED && !session.declinedFancy) {
             player.spigot().sendMessage(clickable(" §x[1] §f" + I18n.t("wizard.search.1") + " §7- " + I18n.t("wizard.search.1.desc"),
                     "/cli select 1", I18n.t("wizard.option.hint")));
-        } else {
+        } else if (ConfigManager.FANCY_CONSOLE_ENABLED) {
             player.spigot().sendMessage(disabledOption(" §7[1] §8§m" + I18n.t("wizard.search.1")
                     + I18n.t("wizard.provider.disabled.suffix"), I18n.t("wizard.provider.disabled.hover")));
         }
@@ -1165,17 +1270,18 @@ public class InitWizardManager {
     private void sendCardTop(Player player, Step step) {
         sendDivider(player);
         sendHeader(player);
-        if (step.displayNumber > 0) {
+        int number = displayNumberOf(step);
+        if (number > 0) {
             player.sendMessage(ColorUtil.translateCustomColors(
-                    I18n.t("wizard.step.progress", step.displayNumber, TOTAL_STEPS)
-                            + "  " + progressDots(step.displayNumber)));
+                    I18n.t("wizard.step.progress", number, totalSteps())
+                            + "  " + progressDots(number)));
         }
         player.sendMessage("");
     }
 
     private String progressDots(int current) {
         StringBuilder sb = new StringBuilder();
-        for (int i = 1; i <= TOTAL_STEPS; i++) {
+        for (int i = 1; i <= totalSteps(); i++) {
             if (i < current) sb.append("§x●");
             else if (i == current) sb.append("§z●");
             else sb.append("§8○");
@@ -1208,7 +1314,9 @@ public class InitWizardManager {
             String off = I18n.t("wizard.summary.disabled");
             player.sendMessage(I18n.t("wizard.basic.meow", cm.isMeowEnabled() ? on : off));
             player.sendMessage(I18n.t("wizard.basic.report", cm.isAutoReportEnabled() ? on : off));
-            player.sendMessage(I18n.t("wizard.basic.stats", cm.isStatsReportEnabled() ? on : off));
+            if (ConfigManager.FANCY_CONSOLE_ENABLED) {
+                player.sendMessage(I18n.t("wizard.basic.stats", cm.isStatsReportEnabled() ? on : off));
+            }
             player.sendMessage(I18n.t("wizard.basic.upgrade", cm.isAutoUpgrade() ? on : off));
         }
     }
@@ -1249,7 +1357,8 @@ public class InitWizardManager {
         switch (next) {
             case PROVIDER -> {
                 // 已绑定过 Fancy 时免问注册，直接进 AI 提供商选择
-                if (plugin.getFancyConsoleManager().hasApiKey()) {
+                // FancyConsole 服务停运时与已绑定一样免问注册，直接进 AI 提供商选择
+                if (plugin.getFancyConsoleManager().hasApiKey() || !ConfigManager.FANCY_CONSOLE_ENABLED) {
                     session.providerSub = ProviderSub.CHOOSE;
                     renderProviderChoose(player, session);
                 } else {

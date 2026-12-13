@@ -58,6 +58,10 @@ public class StatsManager {
             scheduleNextReport();
             plugin.getLogger().info("[StatsManager] 统计上报已启用：每小时以 server-id 匿名上报，无需注册；"
                     + "如需关闭请设置 config.yml 的 settings.stats_report=false");
+        } else if (!ConfigManager.FANCY_CONSOLE_ENABLED) {
+            // 上报端点在已停运的源站上；此时不看 settings.stats_report，日志里要说清真实原因
+            plugin.getLogger().info("[StatsManager] 统计上报已停用：上报服务（FancyConsole）已停运，"
+                    + "settings.stats_report 暂不生效");
         } else {
             plugin.getLogger().info("[StatsManager] 统计上报已禁用（settings.stats_report=false），不会定时上报");
         }

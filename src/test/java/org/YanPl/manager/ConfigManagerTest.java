@@ -212,13 +212,13 @@ class ConfigManagerTest {
     }
 
     @Test
-    @DisplayName("isStatsReportEnabled 默认应返回 true")
-    void testIsStatsReportEnabled_Default_ReturnsTrue() {
-        when(config.getBoolean("settings.stats_report", true)).thenReturn(true);
+    @DisplayName("FancyConsole 服务停运：isStatsReportEnabled 恒为 false")
+    void testIsStatsReportEnabled_FancyConsoleOff_ReturnsFalse() {
+        when(config.getBoolean("settings.stats_report", false)).thenReturn(true);
 
         boolean result = configManager.isStatsReportEnabled();
 
-        assertTrue(result);
+        assertFalse(result);
     }
 
     @Test

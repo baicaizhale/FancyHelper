@@ -3048,6 +3048,10 @@ public class ToolExecutor {
     private String fetchViaJina(String url) {
         try {
             String jinaUrl = plugin.getConfigManager().getJinaProxyUrl();
+            // 未配置代理时用 r.jina.ai 公共端点
+            if (jinaUrl == null || jinaUrl.trim().isEmpty()) {
+                jinaUrl = "https://r.jina.ai/";
+            }
             if (jinaUrl.endsWith("/")) {
                 jinaUrl = jinaUrl.substring(0, jinaUrl.length() - 1);
             }

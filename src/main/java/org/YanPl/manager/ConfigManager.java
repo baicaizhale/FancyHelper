@@ -34,6 +34,25 @@ public class ConfigManager {
     private static final String PLUGIN_VERSION_API = "https://fancy-version.baicaizhale.top/api/plugin/latest";
     private static final String PLUGIN_CDN_BASE = "https://fancy.baicaizhale.top/";
 
+    /**
+     * FancyConsole 服务总开关（写死在代码里，不做成配置项）。FancyConsole 的源站服务器
+     * 没有续费已下线（api.fancy / console.fancy 以及 8443 直连都不可达）：
+     * Fancy 模型、Fancy 搜索、注册绑定与 key 校验、健康监控、统计上报一律停用；
+     * provider.ai / provider.search 里还写着 fancy 的配置自动落到 BYOK。服务恢复后改回 true 即可。
+     * 其余跑在 Cloudflare 上的自家服务（版本接口与下载 CDN、公告、错误上报、Skill 源、
+     * 文件预览、各代理）不经过源站，照常使用。
+     */
+    public static final boolean FANCY_CONSOLE_ENABLED = false;
+
+    /** 停用期间，provider.ai / provider.search 的 Fancy 取值（fancy / fancy-xxx）落到 BYOK 默认值 */
+    private static String offFallback(String value, String fallback) {
+        if (FANCY_CONSOLE_ENABLED || value == null) {
+            return value;
+        }
+        String v = value.trim().toLowerCase();
+        return v.equals("fancy") || v.startsWith("fancy-") ? fallback : value;
+    }
+
     public ConfigManager(FancyHelper plugin) {
         this.plugin = plugin;
         ensureConfigRepaired();
@@ -84,9 +103,9 @@ public class ConfigManager {
     public String getProvider() {
         // 新版结构: provider.ai
         String aiProvider = config.getString("provider.ai", null);
-        if (aiProvider != null) return aiProvider;
+        if (aiProvider != null) return offFallback(aiProvider, "deepseek");
         // 旧版兼容: provider 直接是字符串
-        return config.getString("provider", "fancy");
+        return offFallback(config.getString("provider", "fancy"), "deepseek");
     }
 
     /**
@@ -94,7 +113,7 @@ public class ConfigManager {
      * @return fancy-tavily | fancy-metaso | tavily | metaso | deepseek
      */
     public String getSearchProvider() {
-        return config.getString("provider.search", "fancy-tavily");
+        return offFallback(config.getString("provider.search", "fancy-tavily"), "deepseek");
     }
 
     /**
@@ -102,7 +121,7 @@ public class ConfigManager {
      * @return fancy | deepseek | none
      */
     public String getJinaProvider() {
-        return config.getString("provider.jina", "fancy");
+        return config.getString("provider.jina", "deepseek");
     }
 
     /**
@@ -291,6 +310,12 @@ public class ConfigManager {
                 plugin.getLogger().info("已把 openai 提供商（DeepSeek 端点）迁移为独立 deepseek 提供商，"
                         + "搜索与网页抓取同步切换为 DeepSeek 官方 API（原 openai 段保留未动）");
             }
+
+            // 迁移完成后把 version 戳成当前插件版本。
+            // 此前 version 保持新模板里的值：一旦发版只抬 plugin.yml 而未同步模板 config.yml
+            // （v4.4.3 起即如此），config 版本会永远落后插件版本，导致每次启动都重复迁移，
+            // 且模板里没有的用户自定义键每次启动都会被清掉。
+            newConfig.set("version", pluginVersion);
 
             try {
                 newConfig.save(configFile);
@@ -532,6 +557,73 @@ public class ConfigManager {
     }
 
     /**
+     * 是否使用 Anthropic Messages 协议作为 AI 提供商
+     */
+    public boolean isAnthropicAi() {
+        return "anthropic".equalsIgnoreCase(getProvider());
+    }
+
+    /**
+     * 获取 Anthropic API 地址（官方或任意 Anthropic 协议兼容网关）
+     * @return 基础地址，端点路径由 LLMClient 自动补全
+     */
+    public String getAnthropicApiUrl() {
+        return config.getString("anthropic.api_url", "https://api.anthropic.com");
+    }
+
+    /**
+     * 获取 Anthropic API 密钥
+     * @return Anthropic API 密钥
+     */
+    public String getAnthropicApiKey() {
+        return config.getString("anthropic.api_key", "");
+    }
+
+    /**
+     * 获取 Anthropic 模型名称
+     * @return 模型名称
+     */
+    public String getAnthropicModel() {
+        return config.getString("anthropic.model", "claude-sonnet-4-5");
+    }
+
+    /**
+     * 获取 Anthropic 单次响应最大 token 数（协议必填字段）。
+     * 钳制到 1024..65536，避免配置为 0/负数或超出常见模型上限时被上游直接拒绝。
+     */
+    public int getAnthropicMaxTokens() {
+        return Math.max(1024, Math.min(65536, config.getInt("anthropic.max_tokens", 8192)));
+    }
+
+    /**
+     * 通用 OpenAI 兼容端点是否使用 Responses 协议
+     */
+    public boolean isOpenAiResponsesProtocol() {
+        return "responses".equalsIgnoreCase(getOpenAiProtocol());
+    }
+
+    /**
+     * 获取通用 OpenAI 兼容端点使用的协议。
+     * <ul>
+     *   <li>{@code chat-completions}：OpenAI Chat Completions（默认，旧配置缺省值，行为与旧版一致）</li>
+     *   <li>{@code responses}：OpenAI Responses API（/v1/responses）</li>
+     * </ul>
+     * 配置缺失或取值非法时一律回退 chat-completions 并告警，保证旧配置零影响。
+     */
+    public String getOpenAiProtocol() {
+        String protocol = config.getString("openai.protocol", "");
+        if (protocol == null || protocol.trim().isEmpty()) {
+            return "chat-completions";
+        }
+        String normalized = protocol.trim().toLowerCase();
+        if ("chat-completions".equals(normalized) || "responses".equals(normalized)) {
+            return normalized;
+        }
+        plugin.getLogger().warning("[配置] openai.protocol 取值非法: " + protocol + "（仅支持 chat-completions | responses），已回退 chat-completions");
+        return "chat-completions";
+    }
+
+    /**
      * 获取 Jina Reader 代理地址
      * @return 代理地址（留空则使用默认公共代理）
      */
@@ -588,7 +680,7 @@ public class ConfigManager {
      * @return 是否启用
      */
     public boolean isStatsReportEnabled() {
-        return config.getBoolean("settings.stats_report", true);
+        return FANCY_CONSOLE_ENABLED && config.getBoolean("settings.stats_report", false);
     }
 
     public boolean isCheckUpdate() {

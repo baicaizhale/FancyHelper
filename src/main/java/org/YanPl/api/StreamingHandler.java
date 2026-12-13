@@ -17,6 +17,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -65,6 +67,13 @@ public class StreamingHandler {
     private long pendingUsageCacheHit = 0;   // 流中最后一次出现的 usage 缓存命中 token（DeepSeek 等提供）
     private long pendingUsageCacheMiss = 0;  // 流中最后一次出现的 usage 缓存未命中 token
     private boolean usageSeen = false;     // 本次流是否出现过非零 usage
+    // 本次流的结束原因，统一到 OpenAI 的 finish_reason 语义：
+    // stop / length（达到 max_tokens 或上下文上限）/ tool_calls / content_filter / insufficient_system_resource 等；
+    // 流未给出时为 null。此前流式路径不记录它，日志里写死 "stop"，输出被截断时上层无从得知。
+    private volatile String streamFinishReason = null;
+    // 上游在流中途以数据帧报错的内容（Anthropic 的 error 事件、Responses 的 error/response.failed、
+    // 部分网关的 {"error":...}）。非 null 表示本次流失败：processStream 结束时抛出，不把半截回复当正常完成。
+    private volatile String streamError = null;
 
     // 原生函数调用（Native Function Calling）累加器
     // 流式 tool_calls 跨多个 SSE delta 分片到达：id+name 在首个 delta，arguments 是后续 delta 的 JSON 片段
@@ -73,6 +82,9 @@ public class StreamingHandler {
     private List<NativeToolCall> nativeToolCalls = List.of();
     // 当前活跃 tool_call 的 key：CF gemma 的参数分片不带 id/index 归属，顺序路由到它
     private String currentToolCallKey;
+    // 官方 Responses 流里已收到过增量的正文段（output_index:content_index）：
+    // 其后的 output_text.done 带的是这一段的完整副本，不能再当增量追加
+    private final Set<String> responsesTextDeltaSeen = new HashSet<>();
 
     /** 流式 tool_call 的跨 delta 累加单元。 */
     public record ToolCallAccum(int index, String id, String name, StringBuilder arguments) {
@@ -169,6 +181,82 @@ public class StreamingHandler {
     }
 
     /**
+     * 本次流的结束原因（统一到 OpenAI 的 finish_reason 语义）。
+     * length = 达到 max_tokens 或上下文上限被截断；content_filter = 被内容安全策略拦截；
+     * insufficient_system_resource = 上游推理资源不足被打断；流未给出时为 null。
+     */
+    public String getFinishReason() {
+        return streamFinishReason;
+    }
+
+    /** 本次流是否因达到长度上限被截断（finish_reason=length）。 */
+    public boolean isTruncated() {
+        return "length".equals(streamFinishReason);
+    }
+
+    /** 记录结束原因：三种协议各自的终止信号都归并到这里，后到的非空值覆盖。 */
+    private void recordFinishReason(String finishReason) {
+        if (finishReason != null && !finishReason.isEmpty()) {
+            streamFinishReason = finishReason;
+        }
+    }
+
+    /**
+     * 解析 Anthropic 的 usage。input_tokens 不含缓存命中，总输入 = input + cache_creation + cache_read。
+     * message_start 只带初始值，最终用量以最后一条 message_delta 为准，所以各字段出现即覆盖。
+     * 上游根本不报缓存字段（未实现 prompt caching 的兼容端点）时不记命中统计，避免每轮都刷一条 0%。
+     */
+    private void applyAnthropicUsage(JsonObject usage) {
+        boolean seen = false;
+        if (usage.has("input_tokens") && !usage.get("input_tokens").isJsonNull()) {
+            long in = usage.get("input_tokens").getAsLong();
+            boolean hasWrite = usage.has("cache_creation_input_tokens")
+                    && !usage.get("cache_creation_input_tokens").isJsonNull();
+            boolean hasRead = usage.has("cache_read_input_tokens")
+                    && !usage.get("cache_read_input_tokens").isJsonNull();
+            long cacheWrite = hasWrite ? usage.get("cache_creation_input_tokens").getAsLong() : 0;
+            long cacheRead = hasRead ? usage.get("cache_read_input_tokens").getAsLong() : 0;
+            pendingUsageInput = in + cacheWrite + cacheRead;
+            if (hasWrite || hasRead) {
+                pendingUsageCacheHit = cacheRead;
+                pendingUsageCacheMiss = in + cacheWrite;
+            }
+            seen = true;
+        }
+        if (usage.has("output_tokens") && !usage.get("output_tokens").isJsonNull()) {
+            pendingUsageOutput = usage.get("output_tokens").getAsLong();
+            seen = true;
+        }
+        if (seen) {
+            usageSeen = true;
+        }
+    }
+
+    /** 把上游错误对象压成一行：type/code + message（过长截断，避免刷屏聊天框）。 */
+    private static String describeError(JsonObject error) {
+        String type = error.has("type") && !error.get("type").isJsonNull() ? error.get("type").getAsString()
+                : error.has("code") && !error.get("code").isJsonNull() ? error.get("code").getAsString() : null;
+        String message = error.has("message") && !error.get("message").isJsonNull()
+                ? error.get("message").getAsString() : null;
+        String detail;
+        if (type != null && message != null) {
+            detail = type + " - " + message;
+        } else if (message != null) {
+            detail = message;
+        } else {
+            detail = type != null ? type : error.toString();
+        }
+        return detail.length() > 300 ? detail.substring(0, 300) + "..." : detail;
+    }
+
+    /** 记录流中途的上游错误（只保留第一条）。 */
+    private void recordStreamError(String detail) {
+        if (detail != null && !detail.isEmpty() && streamError == null) {
+            streamError = "上游流式响应中断: " + detail;
+        }
+    }
+
+    /**
      * 思考结束回调是否已触发
      */
     public boolean hasReasoningCompleteFired() {
@@ -204,7 +292,10 @@ public class StreamingHandler {
             reasoningCompleteFired = false;
             toolCallDetected = false;
             nativeToolAccum.clear();
+            responsesTextDeltaSeen.clear();
             nativeToolCalls = List.of();
+            streamFinishReason = null;
+            streamError = null;
 
             logger.info("[Stream] 流式输出已取消并清理资源");
         } catch (Exception e) {
@@ -235,7 +326,10 @@ public class StreamingHandler {
      */
     public String processStream(HttpResponse<InputStream> response) throws IOException {
         nativeToolAccum.clear();
+        responsesTextDeltaSeen.clear();
         nativeToolCalls = List.of();
+        streamFinishReason = null;
+        streamError = null;
         StringBuilder fullText = new StringBuilder();
         StringBuilder nonSseFallback = new StringBuilder();  // 非SSE回退缓冲
         // 上次做思考循环重复检测时的思考内容长度：按 LOOP_CHECK_INTERVAL 节流重查
@@ -269,6 +363,12 @@ public class StreamingHandler {
                     // SSE 注释行（如 FancyConsole 的心跳 ": keep-alive"）：跳过，
                     // 既不污染 nonSseFallback，也不计入看门狗进度
                     if (line.startsWith(":")) {
+                        continue;
+                    }
+                    // SSE 的其他字段行（Anthropic 流每个数据块前都带 event: message_start 之类）：
+                    // 载荷只认 data: 行。此前 event: 行在首个 data: 之前出现时会落进 nonSseFallback，
+                    // 纯工具调用回复（整条流没有正文）收尾时被当成非流式 JSON 解析，一次刷三条 WARN
+                    if (line.startsWith("event:") || line.startsWith("id:") || line.startsWith("retry:")) {
                         continue;
                     }
 
@@ -394,6 +494,12 @@ public class StreamingHandler {
                     logger.warning("[Stream] 非SSE回退解析失败: " + e.getMessage());
                 }
             }
+
+            // 上游在流中途报错：半截回复不算完成，交给错误回调提示玩家（可 /cli retry）。
+            // 此前这类错误帧被静默丢弃，流随后的 EOF 会被当成正常结束，玩家拿到一条残缺或空白的回复。
+            if (streamError != null && !isCancelled.get()) {
+                throw new IOException(streamError);
+            }
             
             flushRemainingBuffer();
 
@@ -508,6 +614,246 @@ public class StreamingHandler {
     }
 
     /**
+     * Responses 协议（OpenAI 官方 / CloudFlare）的流事件。只有增量事件出正文、思考与工具参数：
+     * 官方为顶层扁平 payload（response.output_text.delta / response.refusal.delta /
+     * response.reasoning_summary_text.delta / response.reasoning_text.delta /
+     * response.function_call_arguments.delta），CloudFlare 的事件多一层 data 嵌套
+     * （response.output_text.delta / response.output_text.done / response.reasoning.delta）。
+     *
+     * 其余 response.*（response.created / in_progress / output_item.added / content_part.* /
+     * reasoning_text.done …）只是生命周期通知，携带的是该部分的完整文本而非增量，一律忽略。
+     * 此前它们没有专门分支，会掉进 extractTextFromSSE 末尾给无类型 JSON 准备的通用提取规则
+     * （顶层 response / content / text 字段）；对着真实流（DeepSeek Responses 端点）实测：
+     * response.created / response.in_progress 的 response 对象被当字符串取值而抛异常刷堆栈，
+     * response.reasoning_text.done 把完整思考当正文吐出（连同历史一起污染），
+     * response.output_text.done 让正文再重复一遍。
+     *
+     * @return 正文增量；思考、工具参数与控制事件返回 null
+     */
+    private String handleResponsesEvent(String type, JsonObject json) {
+        // CloudFlare 的事件多一层 data 嵌套，官方为顶层扁平 payload
+        boolean nested = json.has("data") && json.get("data").isJsonObject();
+        JsonObject payload = nested ? json.getAsJsonObject("data") : json;
+
+        // OpenAI 官方 / CF：流结束事件，usage 在 response 对象内（input_tokens/output_tokens）
+        if ("response.completed".equals(type) || "response.incomplete".equals(type)) {
+            if (json.has("response") && json.get("response").isJsonObject()) {
+                JsonObject resp = json.getAsJsonObject("response");
+                if (resp.has("usage") && resp.get("usage").isJsonObject()) {
+                    JsonObject usage = resp.getAsJsonObject("usage");
+                    long pt = usage.has("input_tokens") ? usage.get("input_tokens").getAsLong()
+                            : (usage.has("prompt_tokens") ? usage.get("prompt_tokens").getAsLong() : 0);
+                    long ct = usage.has("output_tokens") ? usage.get("output_tokens").getAsLong()
+                            : (usage.has("completion_tokens") ? usage.get("completion_tokens").getAsLong() : 0);
+                    // OpenAI 自动缓存命中数：usage.input_tokens_details.cached_tokens
+                    // （chat/completions 兼容字段为 prompt_tokens_details.cached_tokens）
+                    long cached = 0;
+                    if (usage.has("input_tokens_details") && usage.get("input_tokens_details").isJsonObject()) {
+                        JsonObject details = usage.getAsJsonObject("input_tokens_details");
+                        if (details.has("cached_tokens") && !details.get("cached_tokens").isJsonNull()) {
+                            cached = details.get("cached_tokens").getAsLong();
+                        }
+                    } else if (usage.has("prompt_tokens_details") && usage.get("prompt_tokens_details").isJsonObject()) {
+                        JsonObject details = usage.getAsJsonObject("prompt_tokens_details");
+                        if (details.has("cached_tokens") && !details.get("cached_tokens").isJsonNull()) {
+                            cached = details.get("cached_tokens").getAsLong();
+                        }
+                    }
+                    if (cached > 0) {
+                        pendingUsageCacheHit = cached;
+                        pendingUsageCacheMiss = Math.max(0, pt - cached);
+                    }
+                    if (pt > 0 || ct > 0) {
+                        pendingUsageInput = pt;
+                        pendingUsageOutput = ct;
+                        usageSeen = true;
+                    }
+                }
+                // 结束原因：completed → stop（输出里带函数调用时记 tool_calls，与 chat-completions 对齐）；
+                // incomplete 按 incomplete_details.reason 映射
+                // （max_output_tokens → length，content_filter → content_filter，其余原样）
+                if ("response.incomplete".equals(type) && resp.has("incomplete_details")
+                        && resp.get("incomplete_details").isJsonObject()) {
+                    JsonObject details = resp.getAsJsonObject("incomplete_details");
+                    String reason = details.has("reason") && !details.get("reason").isJsonNull()
+                            ? details.get("reason").getAsString() : "incomplete";
+                    recordFinishReason("max_output_tokens".equals(reason) ? "length" : reason);
+                } else if ("response.incomplete".equals(type)) {
+                    recordFinishReason("incomplete");
+                } else {
+                    recordFinishReason(responsesOutputHasFunctionCall(resp) ? "tool_calls" : "stop");
+                }
+            }
+            return null;
+        }
+        // OpenAI 官方错误事件：顶层 error 事件自带 code/message；response.failed 的错误在 response.error 里
+        if ("error".equals(type)) {
+            String detail = json.has("message") && !json.get("message").isJsonNull()
+                    ? json.get("message").getAsString() : describeError(json);
+            recordStreamError(detail);
+            return null;
+        }
+        if ("response.failed".equals(type)) {
+            String detail = "";
+            if (json.has("response") && json.get("response").isJsonObject()) {
+                JsonObject resp = json.getAsJsonObject("response");
+                if (resp.has("error") && resp.get("error").isJsonObject()) {
+                    detail = describeError(resp.getAsJsonObject("error"));
+                }
+            }
+            recordStreamError("response.failed" + (detail.isEmpty() ? "" : ": " + detail));
+            return null;
+        }
+
+        // 推理增量：官方为 reasoning_summary_text / reasoning_text，CloudFlare 为 reasoning
+        if ("response.reasoning_summary_text.delta".equals(type) || "response.reasoning_text.delta".equals(type)
+                || "response.reasoning.delta".equals(type)) {
+            if (payload.has("delta") && !payload.get("delta").isJsonNull()) {
+                String rc = payload.get("delta").getAsString();
+                if (!rc.isEmpty()) {
+                    if (reasoningStartTime == -1) {
+                        reasoningStartTime = System.currentTimeMillis();
+                    }
+                    thoughtContent.append(rc);
+                    if (onReasoningCallback != null) {
+                        try { onReasoningCallback.accept(rc); } catch (Exception ignored) {}
+                    }
+                }
+            }
+            return null;
+        }
+        // 正文增量
+        if ("response.output_text.delta".equals(type)) {
+            if (payload.has("delta") && !payload.get("delta").isJsonNull()) {
+                // 首次从 reasoning 切换到 content，标记思考结束
+                if (!reasoningCompleteFired && !reasoningJustCompleted && reasoningStartTime != -1 && thoughtContent.length() > 0) {
+                    reasoningJustCompleted = true;
+                }
+                if (!nested) {
+                    responsesTextDeltaSeen.add(responsesPartKey(payload));
+                }
+                return payload.get("delta").getAsString();
+            }
+            return null;
+        }
+        // 拒答文案也是给玩家看的正文
+        if ("response.refusal.delta".equals(type)) {
+            if (payload.has("delta") && !payload.get("delta").isJsonNull()) {
+                if (!reasoningCompleteFired && !reasoningJustCompleted && reasoningStartTime != -1 && thoughtContent.length() > 0) {
+                    reasoningJustCompleted = true;
+                }
+                return payload.get("delta").getAsString();
+            }
+            return null;
+        }
+        // 一段正文完成：CloudFlare 嵌套形态沿用旧行为（done 里带整段正文）；官方扁平形态的 text 是
+        // 这一段正文的完整副本——增量已经给过的直接忽略，只有整段没收到过增量时才兜底使用
+        if ("response.output_text.done".equals(type)) {
+            if (!payload.has("text") || payload.get("text").isJsonNull()) {
+                return null;
+            }
+            if (nested || !responsesTextDeltaSeen.remove(responsesPartKey(payload))) {
+                if (!reasoningCompleteFired && !reasoningJustCompleted && reasoningStartTime != -1 && thoughtContent.length() > 0) {
+                    reasoningJustCompleted = true;
+                }
+                return payload.get("text").getAsString();
+            }
+            return null;
+        }
+        // 原生函数调用：CF 为嵌套 data.item，OpenAI 官方为顶层 item。
+        // added 登记调用，参数按增量累积；done 事件只在没有增量时兜底补齐
+        if ("response.output_item.added".equals(type) || "response.output_item.done".equals(type)) {
+            JsonObject item = payload.has("item") && payload.get("item").isJsonObject()
+                    ? payload.getAsJsonObject("item") : null;
+            if (item != null && item.has("type") && !item.get("type").isJsonNull()
+                    && "function_call".equals(item.get("type").getAsString())) {
+                mergeResponsesFunctionCall(payload, item);
+            }
+            return null;
+        }
+        if ("response.function_call_arguments.delta".equals(type)) {
+            if (payload.has("delta") && !payload.get("delta").isJsonNull()) {
+                String frag = payload.get("delta").getAsString();
+                // 按 output_index 归并到对应 call（通常只有一个并行 call），key 与 added 分支一致
+                String key = "idx_" + responsesOutputIndex(payload, 0);
+                if (nativeToolAccum.containsKey(key)) {
+                    nativeToolAccum.get(key).arguments().append(frag);
+                } else {
+                    nativeToolAccum.put(key, new ToolCallAccum(responsesOutputIndex(payload, 0), null, null, new StringBuilder(frag)));
+                }
+            }
+            return null;
+        }
+        if ("response.function_call_arguments.done".equals(type)) {
+            if (payload.has("arguments") && !payload.get("arguments").isJsonNull()) {
+                int outIdx = responsesOutputIndex(payload, 0);
+                ToolCallAccum existing = nativeToolAccum.get("idx_" + outIdx);
+                if (existing == null || existing.arguments().length() == 0) {
+                    String args = payload.get("arguments").getAsString();
+                    nativeToolAccum.put("idx_" + outIdx, existing == null
+                            ? new ToolCallAccum(outIdx, null, null, new StringBuilder(args))
+                            : new ToolCallAccum(outIdx, existing.id(), existing.name(), new StringBuilder(args)));
+                }
+            }
+            return null;
+        }
+        // 其余生命周期事件（response.created / in_progress / output_item.added / content_part.* /
+        // reasoning_text.done 等）：忽略
+        return null;
+    }
+
+    /** 官方 Responses 事件按 (output_index, content_index) 定位一段正文；字段缺失时都按 0。 */
+    private static String responsesPartKey(JsonObject payload) {
+        int part = payload.has("content_index") && !payload.get("content_index").isJsonNull()
+                ? payload.get("content_index").getAsInt() : 0;
+        return responsesOutputIndex(payload, 0) + ":" + part;
+    }
+
+    /** 事件所属输出项的序号；字段缺失时取 fallback。 */
+    private static int responsesOutputIndex(JsonObject payload, int fallback) {
+        return payload.has("output_index") && !payload.get("output_index").isJsonNull()
+                ? payload.get("output_index").getAsInt() : fallback;
+    }
+
+    /** response.completed 的 response.output 里是否有函数调用项。 */
+    private static boolean responsesOutputHasFunctionCall(JsonObject resp) {
+        if (!resp.has("output") || !resp.get("output").isJsonArray()) {
+            return false;
+        }
+        for (JsonElement el : resp.getAsJsonArray("output")) {
+            if (!el.isJsonObject()) {
+                continue;
+            }
+            JsonObject item = el.getAsJsonObject();
+            if (item.has("type") && !item.get("type").isJsonNull()
+                    && "function_call".equals(item.get("type").getAsString())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 登记或补齐一个 function_call 输出项（added 与 done 事件共用）：按 output_index 归并。 */
+    private void mergeResponsesFunctionCall(JsonObject payload, JsonObject item) {
+        String name = item.has("name") && !item.get("name").isJsonNull() ? item.get("name").getAsString() : null;
+        String callId = item.has("call_id") && !item.get("call_id").isJsonNull() ? item.get("call_id").getAsString() : null;
+        String args = item.has("arguments") && !item.get("arguments").isJsonNull() ? item.get("arguments").getAsString() : "";
+        // 缺 output_index 时退回当前容量，保证与 args delta 分支 key 一致
+        int outIdx = responsesOutputIndex(payload, nativeToolAccum.size());
+        String key = "idx_" + outIdx;
+        ToolCallAccum existing = nativeToolAccum.get(key);
+        if (existing == null) {
+            nativeToolAccum.put(key, new ToolCallAccum(outIdx, callId, name, new StringBuilder(args)));
+            return;
+        }
+        // 同一 output_index 再次出现（重复 added，或 done 在增量之后）：只补缺失的字段与参数
+        nativeToolAccum.put(key, new ToolCallAccum(outIdx,
+                existing.id() != null ? existing.id() : callId,
+                existing.name() != null ? existing.name() : name,
+                existing.arguments().length() == 0 && !args.isEmpty() ? new StringBuilder(args) : existing.arguments()));
+    }
+
+    /**
      * 从SSE数据行中提取文本内容
      * 支持多种格式：
      * 1. CloudFlare原生格式: {"response":"text"}
@@ -533,9 +879,16 @@ public class StreamingHandler {
             }
 
             // 标记本 chunk 是否包含 reasoning（思考）内容或纯控制信息
-            // （finish_reason / usage / tool_calls），若是则无需在末尾打印"无法提取文本"的调试日志
+            // （finish_reason / usage / tool_calls），若是则无需在末尾打印"无法提取"的调试日志
             boolean hasReasoningInChunk = false;
             boolean hasControlData = false;
+
+            // 流中途的错误帧（通用 {"error":{...}} 形态：Anthropic 的 error 事件及其无名错误帧、
+            // 部分网关在 200 之后补发的错误帧）。记下来由 processStream 在流结束时抛出。
+            if (json.has("error") && json.get("error").isJsonObject()) {
+                recordStreamError(describeError(json.getAsJsonObject("error")));
+                return null;
+            }
 
             // 检测 SSE usage 字段（API 返回的真实 token 消耗）。
             // 某些模型会在每个 chunk 都附带 usage（累计值），只暂存最后一次，流结束时统一触发一次
@@ -566,6 +919,7 @@ public class StreamingHandler {
                     // 流结束标记（finish_reason）chunk：无文本，不打印"无法提取"
                     if (choice.has("finish_reason") && !choice.get("finish_reason").isJsonNull()) {
                         hasControlData = true;
+                        recordFinishReason(choice.get("finish_reason").getAsString());
                     }
                     if (choice.has("delta") && choice.get("delta").isJsonObject()) {
                         var delta = choice.getAsJsonObject("delta");
@@ -621,24 +975,34 @@ public class StreamingHandler {
                 }
             }
 
-            // 2. 尝试解析 CloudFlare Responses API 格式
-            // SSE 事件格式:
-            //   event: response.output_text.delta
-            //   data: {"type":"response.output_text.delta","data":{"delta":"text"}}
-            //   event: response.output_text.done
-            //   data: {"type":"response.output_text.done","data":{"text":"text"}}
-            //   event: response.reasoning.delta
-            //   data: {"type":"response.reasoning.delta","data":{"delta":"thinking"}}
+            // 2. Responses 协议（OpenAI 官方 / CloudFlare）的流事件：统一走专门处理，
+            //    不掉进末尾给无类型 JSON 准备的通用提取规则（原因见 handleResponsesEvent 注释）
             if (json.has("type") && !json.get("type").isJsonNull()) {
                 String type = json.get("type").getAsString();
-                // 捕获思考模型的 reasoning 事件
-                if (type.startsWith("response.reasoning.")) {
-                    hasReasoningInChunk = true;
-                    if (json.has("data") && json.get("data").isJsonObject()) {
-                        JsonObject innerData = json.getAsJsonObject("data");
-                        if (type.endsWith(".delta") && innerData.has("delta") && !innerData.get("delta").isJsonNull()) {
-                            String rc = innerData.get("delta").getAsString();
+                if (type.startsWith("response.") || "error".equals(type)) {
+                    // 只有增量事件出正文；其余 response.* 都是生命周期/控制事件
+                    hasControlData = true;
+                    return handleResponsesEvent(type, json);
+                }
+                // 3. Anthropic Messages SSE 事件（与 response.* 无前缀冲突）
+                //   message_start / content_block_start / content_block_delta / content_block_stop
+                //   / message_delta / message_stop / ping
+                if ("content_block_delta".equals(type)) {
+                    if (json.has("delta") && json.get("delta").isJsonObject()) {
+                        JsonObject delta = json.getAsJsonObject("delta");
+                        String deltaType = delta.has("type") && !delta.get("type").isJsonNull()
+                                ? delta.get("type").getAsString() : "";
+                        if ("text_delta".equals(deltaType) && delta.has("text") && !delta.get("text").isJsonNull()) {
+                            // 首次从 thinking 切换到正文，标记思考结束
+                            if (!reasoningCompleteFired && !reasoningJustCompleted && reasoningStartTime != -1 && thoughtContent.length() > 0) {
+                                reasoningJustCompleted = true;
+                            }
+                            return delta.get("text").getAsString();
+                        }
+                        if ("thinking_delta".equals(deltaType) && delta.has("thinking") && !delta.get("thinking").isJsonNull()) {
+                            String rc = delta.get("thinking").getAsString();
                             if (!rc.isEmpty()) {
+                                hasReasoningInChunk = true;
                                 if (reasoningStartTime == -1) {
                                     reasoningStartTime = System.currentTimeMillis();
                                 }
@@ -647,61 +1011,75 @@ public class StreamingHandler {
                                     try { onReasoningCallback.accept(rc); } catch (Exception ignored) {}
                                 }
                             }
+                            return null;
                         }
-                    }
-                    return null;
-                }
-                if (type.startsWith("response.output_text.")) {
-                    if (json.has("data") && json.get("data").isJsonObject()) {
-                        JsonObject innerData = json.getAsJsonObject("data");
-                        // delta 事件: type="response.output_text.delta", data.delta="text"
-                        if (type.endsWith(".delta") && innerData.has("delta") && !innerData.get("delta").isJsonNull()) {
-                            // 首次从 reasoning 切换到 content，标记思考结束
-                            if (!reasoningCompleteFired && !reasoningJustCompleted && reasoningStartTime != -1 && thoughtContent.length() > 0) {
-                                reasoningJustCompleted = true;
-                            }
-                            return innerData.get("delta").getAsString();
-                        }
-                        // done 事件: type="response.output_text.done", data.text="text"
-                        if (type.endsWith(".done") && innerData.has("text") && !innerData.get("text").isJsonNull()) {
-                            return innerData.get("text").getAsString();
-                        }
-                    }
-                }
-                // 原生函数调用（防御性）：gpt-oss 当前走非流式，此分支为未来流式 Responses 预留
-                if ("response.output_item.added".equals(type)) {
-                    hasControlData = true; // 控制事件，由下方逻辑消费，不是"无法提取"的异常
-                    if (json.has("data") && json.get("data").isJsonObject()) {
-                        JsonObject innerData = json.getAsJsonObject("data");
-                        JsonObject item = innerData.has("item") && innerData.get("item").isJsonObject()
-                                ? innerData.getAsJsonObject("item") : null;
-                        if (item != null && item.has("type") && "function_call".equals(item.get("type").getAsString())) {
-                            String name = item.has("name") && !item.get("name").isJsonNull() ? item.get("name").getAsString() : null;
-                            String callId = item.has("call_id") && !item.get("call_id").isJsonNull() ? item.get("call_id").getAsString() : null;
-                            String args = item.has("arguments") && !item.get("arguments").isJsonNull() ? item.get("arguments").getAsString() : "";
-                            int idx = nativeToolAccum.size();
-                            nativeToolAccum.put("idx_" + idx, new ToolCallAccum(idx, callId, name, new StringBuilder(args)));
-                        }
-                    }
-                    return null;
-                }
-                if ("response.function_call_arguments.delta".equals(type)) {
-                    hasControlData = true; // 工具调用参数增量，由下方逻辑消费
-                    if (json.has("data") && json.get("data").isJsonObject()) {
-                        JsonObject innerData = json.getAsJsonObject("data");
-                        if (innerData.has("delta") && !innerData.get("delta").isJsonNull()) {
-                            String frag = innerData.get("delta").getAsString();
-                            // 按 output_index 归并到对应 call（通常只有一个并行 call），key 与 added 分支一致
-                            int outIdx = innerData.has("output_index") && !innerData.get("output_index").isJsonNull()
-                                    ? innerData.get("output_index").getAsInt() : 0;
-                            String key = "idx_" + outIdx;
+                        if ("input_json_delta".equals(deltaType) && delta.has("partial_json") && !delta.get("partial_json").isJsonNull()) {
+                            hasControlData = true;
+                            String frag = delta.get("partial_json").getAsString();
+                            // 按 content_block_index 归并到对应 tool_use，key 与 content_block_start 分支一致
+                            int blockIdx = json.has("index") && !json.get("index").isJsonNull()
+                                    ? json.get("index").getAsInt() : 0;
+                            String key = "idx_" + blockIdx;
                             if (nativeToolAccum.containsKey(key)) {
                                 nativeToolAccum.get(key).arguments().append(frag);
                             } else {
-                                nativeToolAccum.put(key, new ToolCallAccum(outIdx, null, null, new StringBuilder(frag)));
+                                nativeToolAccum.put(key, new ToolCallAccum(blockIdx, null, null, new StringBuilder(frag)));
+                            }
+                            return null;
+                        }
+                    }
+                    return null;
+                }
+                if ("content_block_start".equals(type)) {
+                    hasControlData = true;
+                    if (json.has("content_block") && json.get("content_block").isJsonObject()) {
+                        JsonObject block = json.getAsJsonObject("content_block");
+                        if (block.has("type") && "tool_use".equals(block.get("type").getAsString())) {
+                            String name = block.has("name") && !block.get("name").isJsonNull() ? block.get("name").getAsString() : null;
+                            String callId = block.has("id") && !block.get("id").isJsonNull() ? block.get("id").getAsString() : null;
+                            int blockIdx = json.has("index") && !json.get("index").isJsonNull()
+                                    ? json.get("index").getAsInt() : nativeToolAccum.size();
+                            String key = "idx_" + blockIdx;
+                            ToolCallAccum existing = nativeToolAccum.get(key);
+                            if (existing == null) {
+                                nativeToolAccum.put(key, new ToolCallAccum(blockIdx, callId, name, new StringBuilder()));
+                            } else if (existing.name() == null && name != null) {
+                                // 先收到 input_json_delta 后补 start：补齐 id/name，保留已累积参数
+                                nativeToolAccum.put(key, new ToolCallAccum(blockIdx, callId, name, existing.arguments()));
                             }
                         }
                     }
+                    return null;
+                }
+                if ("message_start".equals(type)) {
+                    hasControlData = true;
+                    if (json.has("message") && json.get("message").isJsonObject()) {
+                        JsonObject message = json.getAsJsonObject("message");
+                        if (message.has("usage") && message.get("usage").isJsonObject()) {
+                            applyAnthropicUsage(message.getAsJsonObject("usage"));
+                        }
+                    }
+                    return null;
+                }
+                if ("message_delta".equals(type)) {
+                    hasControlData = true;
+                    if (json.has("delta") && json.get("delta").isJsonObject()) {
+                        JsonObject delta = json.getAsJsonObject("delta");
+                        if (delta.has("stop_reason") && !delta.get("stop_reason").isJsonNull()) {
+                            // Anthropic 的 stop_reason 统一成 OpenAI 叫法（end_turn → stop 等），上层只认后者
+                            recordFinishReason(ResponseParser.normalizeAnthropicStopReason(
+                                    delta.get("stop_reason").getAsString()));
+                        }
+                    }
+                    // 最终用量以最后一条 message_delta 为准（DeepSeek 兼容端点实测：最终输入量与
+                    // 缓存命中数都在这里，message_start 里只是初始值），字段出现即覆盖
+                    if (json.has("usage") && json.get("usage").isJsonObject()) {
+                        applyAnthropicUsage(json.getAsJsonObject("usage"));
+                    }
+                    return null;
+                }
+                if ("message_stop".equals(type) || "content_block_stop".equals(type) || "ping".equals(type)) {
+                    hasControlData = true;
                     return null;
                 }
             }

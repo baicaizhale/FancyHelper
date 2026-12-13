@@ -25,7 +25,7 @@ FancyHelper 就是来解决这个问题的。装好之后，你在游戏里直�
 
 - **聊天式管理** — 输入 `/cli` 进入对话模式，像跟真人管理员聊天一样管服务器
 - **初始化向导** — 第一次 `/cli` 会弹出初始化向导，一路点选就能配好语言、AI 提供商、搜索和网页抓取，答到哪存到哪，走完自动进入对话（随时可用 `/fancy init` 重跑）
-- **AI 自动生成指令** — 默认走 FancyConsole（免密钥中转），也支持 OpenAI、DeepSeek、CloudFlare Workers AI 等 OpenAI 兼容端点（BYOK 自带密钥）
+- **AI 自动生成指令** — BYOK（自带 API Key），支持 DeepSeek、OpenAI 兼容端点、Anthropic 协议端点和 CloudFlare Workers AI，默认提供商是 DeepSeek
 - **四种对话模式** — **普通**模式每条指令都确认；**YOLO** 模式同意协议后自动执行，但 `op`、`ban`、`stop` 等高危操作仍会确认；**SMART** 模式由 AI 结合上下文自判要不要先问你，明确交代的操作直接执行；**Plan** 模式先规划后执行，适合复杂任务
 - **执行前确认** — 普通模式下 AI 生成的指令默认需要手动确认（`y`/`n`）才会执行，不会乱来
 - **实时状态条** — 动作栏显示 AI 当前在干嘛（思考中 / 执行中 / 等你确认），流式输出逐字展示
@@ -81,25 +81,25 @@ FancyHelper 就是来解决这个问题的。装好之后，你在游戏里直�
 
 ### 配置 AI
 
-插件默认使用 **FancyConsole**，开箱即用，但需要完成一次注册绑定。最省事的走法是初始化向导：
+插件需要你自己准备一个 AI 服务的 API Key（BYOK）。默认提供商是 DeepSeek：对话、联网搜索、网页抓取共用同一个 Key。最省事的走法是初始化向导：
 
-1. 游戏里输入 `/cli`（或 `/fancy`），没绑过 key 会直接弹出初始化询问卡，点进向导；没弹就输 `/fancy init`
-2. 跟着卡片点选：选语言 → 绑 FancyConsole Key（卡里带注册链接，注册完把 Key 直接发进聊天框）→ 搜索和网页抓取按需选
+1. 游戏里输入 `/cli`（或 `/fancy`），还没配置 key 会直接弹出初始化询问卡，点进向导；没弹就输 `/fancy init`
+2. 跟着卡片点选：选语言 → 选 AI 提供商并把 API Key 直接发进聊天框 → 搜索和网页抓取按需选
 3. 走完向导自动进入对话模式，直接打字就能用
 
-不想走向导，老流程也还在：
+不想走向导，也可以直接改 `config.yml`：把 `provider.ai` 改成 `deepseek`、`openai`、`anthropic` 或 `cloudflare`，填好对应的 `api_key` / `cf_key`。
 
-1. 游戏里输入 `/cli`，点击消息里的链接前往注册页面
-2. 注册完成后拿到 API Key，游戏里输入 `/cli bind <API Key>`
-3. 绑定成功即可开始对话
-
-**想用自己的 API Key（BYOK）：** 把 `config.yml` 里的 `provider.ai` 改成 `openai` 或 `cloudflare`，填好对应的 `api_key` / `cf_key`。
+原先默认的 FancyConsole 免费服务已停运。旧配置里 `provider.ai: fancy` 会自动按 DeepSeek 处理，填上 `deepseek.api_key` 即可继续使用。
 
 **CloudFlare Workers AI 配置：**
 教程详见 [![blog](https://img.shields.io/badge/创建Cloudflare的AI访问密钥-Blog-blue)](https://blog.baicaizhale.top/post/create-cf-key-for-fhai)
 
 **OpenAI 兼容 API（DeepSeek、OpenAI 等）：**
 教程详见 [![blog](https://img.shields.io/badge/OpenAI兼容端点配置指南-Blog-blue)](https://blog.baicaizhale.top/post/openai-compatible-providers)
+
+**Anthropic 协议端点（Claude 官方 / 兼容网关）：** `config.yml` 里把 `provider.ai` 改成 `anthropic`，填好 `anthropic.api_url`（官方为 `https://api.anthropic.com`，也支持任意 Anthropic 协议中转网关）、`anthropic.api_key`、`anthropic.model`。`anthropic.max_tokens` 为单次响应上限（默认 8192），协议必填字段，无需改动。
+
+**OpenAI Responses 协议：** `openai` 段新增 `protocol` 配置项，`chat-completions`（默认）走传统 Chat Completions 端点，`responses` 走 OpenAI Responses API（`/v1/responses`）。删除该行或填错值一律按 `chat-completions` 处理，旧配置无需任何改动。`api_url` 支持只写基础地址（自动补全端点路径），从旧端点地址切换时 `/chat/completions` 会自动替换为 `/responses`。
 
 **MCP 工具服务器：**
 教程详见 [![blog](https://img.shields.io/badge/MCP%20配置指南-Blog-blue)](https://blog.baicaizhale.top/post/mcp-config)
@@ -136,7 +136,7 @@ FancyHelper 就是来解决这个问题的。装好之后，你在游戏里直�
 | :--- | :--- | :--- |
 | `/fancyhelper` | 插件主指令（别名：`/cli`, `/fancy`） | `fancyhelper.cli` |
 | `/fancyhelper init` | 运行初始化向导 | `fancyhelper.init` |
-| `/fancyhelper bind <key>` | 绑定 FancyConsole API Key | 所有玩家 |
+| `/fancyhelper bind <key>` | 绑定 FancyConsole API Key（FancyConsole 服务已停运，当前不可用） | 所有玩家 |
 | `/fancyhelper reload [target]` | 重载插件配置（可指定 `config` / `workspace` / `playerdata` / `skill` / `mcp` / `deeply`） | `fancyhelper.reload` |
 | `/fancyhelper status` | 查看插件状态 | 所有玩家 |
 | `/fancyhelper yolo` / `smart` / `normal` / `plan` | 切换对话模式 | 所有玩家 |

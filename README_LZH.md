@@ -92,7 +92,7 @@
 2. 注册既成，得 API Key，境中输入 `/cli bind <API Key>`。
 3. 绑定成功，即可对谈。
 
-**欲用己钥（BYOK）：** 将 `config.yml` 之 `provider.ai` 改为 `openai` 或 `cloudflare`，填妥相应之 `api_key` / `cf_key`。
+**欲用己钥（BYOK）：** 将 `config.yml` 之 `provider.ai` 改为 `openai`、`deepseek`、`anthropic` 或 `cloudflare`，填妥相应之 `api_key` / `cf_key`。
 
 **CloudFlare Workers AI：**
 教程详见 [![blog](https://img.shields.io/badge/创Cloudflare之AI访问密钥-Blog-blue)](https://blog.baicaizhale.top/post/create-cf-key-for-fhai)
