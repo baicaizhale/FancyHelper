@@ -36,6 +36,8 @@ public class CloudErrorReport {
      */
     public void report(Throwable throwable) {
         if (throwable == null) return;
+        // FancyConsole 服务停运：上报端点已不存在
+        if (!org.YanPl.manager.ConfigManager.FANCY_CONSOLE_ENABLED) return;
 
         // 检查配置是否启用自动上报
         if (plugin instanceof FancyHelper) {

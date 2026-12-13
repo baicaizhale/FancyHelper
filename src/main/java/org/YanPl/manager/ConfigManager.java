@@ -34,6 +34,31 @@ public class ConfigManager {
     private static final String PLUGIN_VERSION_API = "https://fancy-version.baicaizhale.top/api/plugin/latest";
     private static final String PLUGIN_CDN_BASE = "https://fancy.baicaizhale.top/";
 
+    /**
+     * FancyConsole 服务总开关（写死在代码里，不做成配置项）。作者的服务器已停运：
+     * Fancy 模型、注册绑定、健康监控、公告、统计/错误上报、fancy-version 更新源与下载 CDN、
+     * Skill 主源、ProtocolLib 下载镜像、文件预览上传、搜索/抓取代理一律停用；
+     * provider.* 里还写着 fancy 的配置自动落到 BYOK。服务恢复后改回 true 即可。
+     */
+    public static final boolean FANCY_CONSOLE_ENABLED = false;
+
+    /** 停用期间，provider.* 的 Fancy 取值（fancy / fancy-xxx）落到对应的 BYOK 默认值 */
+    private static String offFallback(String value, String fallback) {
+        if (FANCY_CONSOLE_ENABLED || value == null) {
+            return value;
+        }
+        String v = value.trim().toLowerCase();
+        return v.equals("fancy") || v.startsWith("fancy-") ? fallback : value;
+    }
+
+    /** 停用期间，仍指向 FancyConsole（*.baicaizhale.top）的代理地址视为未填 */
+    private String withoutFancyHost(String url) {
+        if (FANCY_CONSOLE_ENABLED || url == null) {
+            return url;
+        }
+        return url.toLowerCase().contains(".baicaizhale.top") ? "" : url;
+    }
+
     public ConfigManager(FancyHelper plugin) {
         this.plugin = plugin;
         ensureConfigRepaired();
@@ -84,9 +109,9 @@ public class ConfigManager {
     public String getProvider() {
         // 新版结构: provider.ai
         String aiProvider = config.getString("provider.ai", null);
-        if (aiProvider != null) return aiProvider;
+        if (aiProvider != null) return offFallback(aiProvider, "deepseek");
         // 旧版兼容: provider 直接是字符串
-        return config.getString("provider", "fancy");
+        return offFallback(config.getString("provider", "fancy"), "deepseek");
     }
 
     /**
@@ -94,7 +119,7 @@ public class ConfigManager {
      * @return fancy-tavily | fancy-metaso | tavily | metaso | deepseek
      */
     public String getSearchProvider() {
-        return config.getString("provider.search", "fancy-tavily");
+        return offFallback(config.getString("provider.search", "fancy-tavily"), "deepseek");
     }
 
     /**
@@ -102,7 +127,7 @@ public class ConfigManager {
      * @return fancy | deepseek | none
      */
     public String getJinaProvider() {
-        return config.getString("provider.jina", "fancy");
+        return offFallback(config.getString("provider.jina", "fancy"), "deepseek");
     }
 
     /**
@@ -466,7 +491,7 @@ public class ConfigManager {
     }
 
     public String getCloudflareProxyUrl() {
-        return config.getString("cloudflare.proxy_url", "");
+        return withoutFancyHost(config.getString("cloudflare.proxy_url", ""));
     }
 
     public String getCloudflareModel() {
@@ -609,7 +634,7 @@ public class ConfigManager {
      * @return 代理地址（留空则使用默认公共代理）
      */
     public String getJinaProxyUrl() {
-        return config.getString("jina.proxy_url", "https://jina.proxy.baicaizhale.top");
+        return withoutFancyHost(config.getString("jina.proxy_url", ""));
     }
 
     /**
@@ -661,7 +686,7 @@ public class ConfigManager {
      * @return 是否启用
      */
     public boolean isStatsReportEnabled() {
-        return config.getBoolean("settings.stats_report", true);
+        return FANCY_CONSOLE_ENABLED && config.getBoolean("settings.stats_report", false);
     }
 
     public boolean isCheckUpdate() {
@@ -684,7 +709,7 @@ public class ConfigManager {
      * 获取 Skill 主下载源
      */
     public String getSkillPrimaryMirror() {
-        return SKILL_PRIMARY_MIRROR;
+        return FANCY_CONSOLE_ENABLED ? SKILL_PRIMARY_MIRROR : SKILL_REPO_BASE;
     }
 
     /**
@@ -783,7 +808,7 @@ public class ConfigManager {
      * @return 代理地址（如为空则使用官方地址）
      */
     public String getTavilyProxyUrl() {
-        return config.getString("tavily.proxy_url", "");
+        return withoutFancyHost(config.getString("tavily.proxy_url", ""));
     }
 
     /**

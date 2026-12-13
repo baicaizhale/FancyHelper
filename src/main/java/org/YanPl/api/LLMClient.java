@@ -1141,7 +1141,7 @@ public class LLMClient {
     private AIResponse chatWithDeepSeek(org.bukkit.entity.Player player, DialogueSession session, List<String> systemPrompts) throws IOException {
         String apiKey = plugin.getConfigManager().getDeepSeekApiKey();
         if (apiKey == null || apiKey.isEmpty()) {
-            throw new IOException("§zFancyHelper§b§r §7> §f请先在配置文件中设置 deepseek.api_key。");
+            throw new IOException("§zFancyHelper§b§r §7> §f请先设置 DeepSeek API Key（游戏内执行 /fancy init，或在 config.yml 填写 deepseek.api_key）。");
         }
         String model = plugin.getConfigManager().getDeepSeekModel();
         return chatWithOpenAICompat(player, session, systemPrompts,
@@ -2539,7 +2539,7 @@ public class LLMClient {
                                              boolean disableThinking) throws IOException {
         String apiKey = plugin.getConfigManager().getDeepSeekApiKey();
         if (apiKey == null || apiKey.isEmpty()) {
-            throw new IOException("§zFancyHelper§b§r §7> §f请先在配置文件中设置 deepseek.api_key。");
+            throw new IOException("§zFancyHelper§b§r §7> §f请先设置 DeepSeek API Key（游戏内执行 /fancy init，或在 config.yml 填写 deepseek.api_key）。");
         }
         return chatStreamingWithOpenAICompat(player, session, systemPrompts, streamingHandler,
                 "https://api.deepseek.com/chat/completions",

@@ -61,8 +61,11 @@ public class CLICommand implements CommandExecutor, TabCompleter {
                 Player gatePlayer = (Player) sender;
                 if (gatePlayer.hasPermission("fancyhelper.init")) {
                     plugin.getInitWizardManager().showUninitializedPrompt(gatePlayer);
-                } else {
+                } else if (org.YanPl.manager.ConfigManager.FANCY_CONSOLE_ENABLED) {
                     showRegistrationPrompt(gatePlayer);
+                } else {
+                    // FancyConsole 服务停运：不再引导注册，提示找管理员配置 BYOK
+                    gatePlayer.sendMessage(I18n.t("cli.byok.askadmin"));
                 }
                 return true;
             }
@@ -97,6 +100,11 @@ public class CLICommand implements CommandExecutor, TabCompleter {
             case "bind":
                 if (!(sender instanceof Player)) {
                     sender.sendMessage(I18n.t("cli.only.player"));
+                    return true;
+                }
+                if (!org.YanPl.manager.ConfigManager.FANCY_CONSOLE_ENABLED) {
+                    // FancyConsole 服务停运：没有可绑定的服务
+                    sender.sendMessage(I18n.t("cli.bind.disabled"));
                     return true;
                 }
                 return handleBind((Player) sender, args);
@@ -483,6 +491,11 @@ public class CLICommand implements CommandExecutor, TabCompleter {
      * 显示注册引导提示
      */
     private void showRegistrationPrompt(Player player) {
+        if (!org.YanPl.manager.ConfigManager.FANCY_CONSOLE_ENABLED) {
+            // FancyConsole 服务停运：注册入口已不存在，提示找管理员配置 BYOK
+            player.sendMessage(I18n.t("cli.byok.askadmin"));
+            return;
+        }
         String regUrl = plugin.getFancyConsoleManager().getRegistrationUrl();
         String serverId = plugin.getFancyConsoleManager().getServerId();
 
@@ -1951,6 +1964,22 @@ public class CLICommand implements CommandExecutor, TabCompleter {
 
         // 开始下载并安装 ProtocolLib
         sender.sendMessage(I18n.t("cli.lib.downloading"));
+
+        // FancyConsole 服务停运：不再走自家下载镜像，改按 MC 版本从 GitHub 下载并启用
+        if (!org.YanPl.manager.ConfigManager.FANCY_CONSOLE_ENABLED) {
+            Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+                boolean ok;
+                try {
+                    ok = new org.YanPl.manager.ProtocolLibBootstrap(plugin).ensureInstalled();
+                } catch (Throwable t) {
+                    ok = false;
+                }
+                boolean done = ok;
+                Bukkit.getScheduler().runTask(plugin, () -> sender.sendMessage(done
+                        ? I18n.t("cli.lib.done") : I18n.t("cli.lib.fail", "GitHub")));
+            });
+            return;
+        }
 
         // 异步执行下载操作
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {

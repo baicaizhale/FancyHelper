@@ -810,6 +810,8 @@ public class ToolExecutor {
     }
 
     private String submitToViewFancy(String args) {
+        // FancyConsole 服务停运：文件预览上传不可用
+        if (!ConfigManager.FANCY_CONSOLE_ENABLED) return null;
         if (args == null) return null;
         String trimmed = args.trim();
         String path;
@@ -864,6 +866,8 @@ public class ToolExecutor {
      * 可由确认时预览或 YOLO 执行成功后调用
      */
     private String submitEditToViewFancy(String path, String before, String after) {
+        // FancyConsole 服务停运：文件预览上传不可用
+        if (!ConfigManager.FANCY_CONSOLE_ENABLED) return null;
         if (path == null || before == null || after == null) return null;
         try {
             final String baseUrl = "https://view.fancy.baicaizhale.top";
@@ -3021,6 +3025,10 @@ public class ToolExecutor {
     private String fetchViaJina(String url) {
         try {
             String jinaUrl = plugin.getConfigManager().getJinaProxyUrl();
+            // 未配置代理时用 r.jina.ai 公共端点（原先默认的 FancyConsole 代理已停运）
+            if (jinaUrl == null || jinaUrl.trim().isEmpty()) {
+                jinaUrl = "https://r.jina.ai/";
+            }
             if (jinaUrl.endsWith("/")) {
                 jinaUrl = jinaUrl.substring(0, jinaUrl.length() - 1);
             }

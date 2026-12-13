@@ -118,7 +118,8 @@ public class InitWizardManager {
     private static class WizardSession {
         Step step = Step.LANG;
         // 初始子状态是"是否注册 FancyConsole"询问（2a），答完才进 CHOOSE 选 AI 提供商（2b）
-        ProviderSub providerSub = ProviderSub.REGISTER_ASK;
+        // FancyConsole 服务停运时不询问注册，直接选 AI 提供商（BYOK）
+        ProviderSub providerSub = ConfigManager.FANCY_CONSOLE_ENABLED ? ProviderSub.REGISTER_ASK : ProviderSub.CHOOSE;
         SearchSub searchSub = SearchSub.CHOOSE;
         long expiry = System.currentTimeMillis() + SESSION_TIMEOUT_MS;
 
@@ -765,6 +766,12 @@ public class InitWizardManager {
             }
             case CHOOSE: {
                 if (lower.equals("1") || lower.equals("fancy")) {
+                    if (!ConfigManager.FANCY_CONSOLE_ENABLED) {
+                        // FancyConsole 服务停运：选项未展示，按无效输入处理
+                        player.sendMessage(I18n.t("wizard.invalid.input", input));
+                        renderSearch(player, session);
+                        return true;
+                    }
                     if (session.declinedFancy) {
                         // 选项已画删除线，这里兜底拦截直接打字输入的情况
                         player.sendMessage(I18n.t("wizard.fancyreg.needregister"));
@@ -1133,10 +1140,11 @@ public class InitWizardManager {
         sendCardTop(player, Step.SEARCH);
         player.sendMessage(I18n.t("wizard.search.question"));
         player.sendMessage("");
-        if (!session.declinedFancy) {
+        // FancyConsole 服务停运时两个分支都不展示 Fancy 搜索
+        if (ConfigManager.FANCY_CONSOLE_ENABLED && !session.declinedFancy) {
             player.spigot().sendMessage(clickable(" §x[1] §f" + I18n.t("wizard.search.1") + " §7- " + I18n.t("wizard.search.1.desc"),
                     "/cli select 1", I18n.t("wizard.option.hint")));
-        } else {
+        } else if (ConfigManager.FANCY_CONSOLE_ENABLED) {
             player.spigot().sendMessage(disabledOption(" §7[1] §8§m" + I18n.t("wizard.search.1")
                     + I18n.t("wizard.provider.disabled.suffix"), I18n.t("wizard.provider.disabled.hover")));
         }
