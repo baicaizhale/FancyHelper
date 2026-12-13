@@ -650,7 +650,8 @@ public class StreamingHandler {
                         usageSeen = true;
                     }
                 }
-                // 结束原因：completed → stop；incomplete 按 incomplete_details.reason 映射
+                // 结束原因：completed → stop（输出里带函数调用时记 tool_calls，与 chat-completions 对齐）；
+                // incomplete 按 incomplete_details.reason 映射
                 // （max_output_tokens → length，content_filter → content_filter，其余原样）
                 if ("response.incomplete".equals(type) && resp.has("incomplete_details")
                         && resp.get("incomplete_details").isJsonObject()) {
@@ -658,8 +659,10 @@ public class StreamingHandler {
                     String reason = details.has("reason") && !details.get("reason").isJsonNull()
                             ? details.get("reason").getAsString() : "incomplete";
                     recordFinishReason("max_output_tokens".equals(reason) ? "length" : reason);
+                } else if ("response.incomplete".equals(type)) {
+                    recordFinishReason("incomplete");
                 } else {
-                    recordFinishReason("response.incomplete".equals(type) ? "incomplete" : "stop");
+                    recordFinishReason(responsesOutputHasFunctionCall(resp) ? "tool_calls" : "stop");
                 }
             }
             return null;
@@ -683,72 +686,6 @@ public class StreamingHandler {
             return null;
         }
 
-        // OpenAI 官方 / CF：流结束事件，usage 在 response 对象内（input_tokens/output_tokens）
-        if ("response.completed".equals(type) || "response.incomplete".equals(type)) {
-            if (json.has("response") && json.get("response").isJsonObject()) {
-                JsonObject resp = json.getAsJsonObject("response");
-                if (resp.has("usage") && resp.get("usage").isJsonObject()) {
-                    JsonObject usage = resp.getAsJsonObject("usage");
-                    long pt = usage.has("input_tokens") ? usage.get("input_tokens").getAsLong()
-                            : (usage.has("prompt_tokens") ? usage.get("prompt_tokens").getAsLong() : 0);
-                    long ct = usage.has("output_tokens") ? usage.get("output_tokens").getAsLong()
-                            : (usage.has("completion_tokens") ? usage.get("completion_tokens").getAsLong() : 0);
-                    // OpenAI 自动缓存命中数：usage.input_tokens_details.cached_tokens
-                    // （chat/completions 兼容字段为 prompt_tokens_details.cached_tokens）
-                    long cached = 0;
-                    if (usage.has("input_tokens_details") && usage.get("input_tokens_details").isJsonObject()) {
-                        JsonObject details = usage.getAsJsonObject("input_tokens_details");
-                        if (details.has("cached_tokens") && !details.get("cached_tokens").isJsonNull()) {
-                            cached = details.get("cached_tokens").getAsLong();
-                        }
-                    } else if (usage.has("prompt_tokens_details") && usage.get("prompt_tokens_details").isJsonObject()) {
-                        JsonObject details = usage.getAsJsonObject("prompt_tokens_details");
-                        if (details.has("cached_tokens") && !details.get("cached_tokens").isJsonNull()) {
-                            cached = details.get("cached_tokens").getAsLong();
-                        }
-                    }
-                    if (cached > 0) {
-                        pendingUsageCacheHit = cached;
-                        pendingUsageCacheMiss = Math.max(0, pt - cached);
-                    }
-                    if (pt > 0 || ct > 0) {
-                        pendingUsageInput = pt;
-                        pendingUsageOutput = ct;
-                        usageSeen = true;
-                    }
-                }
-                // 结束原因：completed → stop；incomplete 按 incomplete_details.reason 映射
-                // （max_output_tokens → length，content_filter → content_filter，其余原样）
-                if ("response.incomplete".equals(type) && resp.has("incomplete_details")
-                        && resp.get("incomplete_details").isJsonObject()) {
-                    JsonObject details = resp.getAsJsonObject("incomplete_details");
-                    String reason = details.has("reason") && !details.get("reason").isJsonNull()
-                            ? details.get("reason").getAsString() : "incomplete";
-                    recordFinishReason("max_output_tokens".equals(reason) ? "length" : reason);
-                } else {
-                    recordFinishReason("response.incomplete".equals(type) ? "incomplete" : "stop");
-                }
-            }
-            return null;
-        }
-        // OpenAI 官方错误事件：顶层 error 事件自带 code/message；response.failed 的错误在 response.error 里
-        if ("error".equals(type)) {
-            String detail = json.has("message") && !json.get("message").isJsonNull()
-                    ? json.get("message").getAsString() : describeError(json);
-            recordStreamError(detail);
-            return null;
-        }
-        if ("response.failed".equals(type)) {
-            String detail = "";
-            if (json.has("response") && json.get("response").isJsonObject()) {
-                JsonObject resp = json.getAsJsonObject("response");
-                if (resp.has("error") && resp.get("error").isJsonObject()) {
-                    detail = describeError(resp.getAsJsonObject("error"));
-                }
-            }
-            recordStreamError("response.failed" + (detail.isEmpty() ? "" : ": " + detail));
-            return null;
-        }
         // 推理增量：官方为 reasoning_summary_text / reasoning_text，CloudFlare 为 reasoning
         if ("response.reasoning_summary_text.delta".equals(type) || "response.reasoning_text.delta".equals(type)
                 || "response.reasoning.delta".equals(type)) {
@@ -857,6 +794,24 @@ public class StreamingHandler {
     private static int responsesOutputIndex(JsonObject payload, int fallback) {
         return payload.has("output_index") && !payload.get("output_index").isJsonNull()
                 ? payload.get("output_index").getAsInt() : fallback;
+    }
+
+    /** response.completed 的 response.output 里是否有函数调用项。 */
+    private static boolean responsesOutputHasFunctionCall(JsonObject resp) {
+        if (!resp.has("output") || !resp.get("output").isJsonArray()) {
+            return false;
+        }
+        for (JsonElement el : resp.getAsJsonArray("output")) {
+            if (!el.isJsonObject()) {
+                continue;
+            }
+            JsonObject item = el.getAsJsonObject();
+            if (item.has("type") && !item.get("type").isJsonNull()
+                    && "function_call".equals(item.get("type").getAsString())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 登记或补齐一个 function_call 输出项（added 与 done 事件共用）：按 output_index 归并。 */

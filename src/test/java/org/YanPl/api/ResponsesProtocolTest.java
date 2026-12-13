@@ -371,6 +371,7 @@ class ResponsesProtocolTest {
         List<String> warnings = attachWarningCollector();
         String full = runStream(REAL_SHAPED_TEXT_STREAM);
         assertEquals("你好喵～今天想做什么？", full);
+        assertEquals("stop", handler.getFinishReason());
         assertEquals("玩家在问好，直接回一句。", handler.getThoughtContent());
         assertTrue(handler.hasReasoningCompleteFired(), "首个正文增量应触发思考结束");
         assertTrue(warnings.isEmpty(), "不应有 WARN: " + warnings);
@@ -403,9 +404,14 @@ class ResponsesProtocolTest {
                 + "event: response.output_item.done\n"
                 + "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"run\",\"arguments\":\"{\\\"command\\\": \\\"time query gametime\\\"}\"}}\n\n"
                 + "event: response.completed\n"
-                + "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":30}}}\n\n"
+                // 真实流的 completed 事件带完整的 response.output，函数调用项也在里面
+                + "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\","
+                + "\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"我来查一下喵～\"}]},"
+                + "{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"run\",\"arguments\":\"{\\\"command\\\": \\\"time query gametime\\\"}\"}],"
+                + "\"usage\":{\"input_tokens\":50,\"output_tokens\":30}}}\n\n"
                 + "data: [DONE]\n\n");
         assertEquals("我来查一下喵～", full);
+        assertEquals("tool_calls", handler.getFinishReason());
         finalizeCalls();
         List<NativeToolCall> calls = handler.getNativeToolCalls();
         assertEquals(1, calls.size());
