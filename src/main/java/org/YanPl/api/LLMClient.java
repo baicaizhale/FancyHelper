@@ -78,6 +78,21 @@ public class LLMClient {
     }
 
     /**
+     * 是否属于值得重试的偶发链路错误（JDK 在连接被对端悄悄关闭等情况下抛出的消息）。
+     */
+    static boolean isTransientNetworkError(String errorMsg) {
+        if (errorMsg == null) {
+            return false;
+        }
+        return errorMsg.contains("header parser received no bytes")
+                || errorMsg.contains("Connection reset")
+                || errorMsg.contains("EOF reached")
+                // TLS 握手阶段被对端/中间设备掐断（JDK 12+ 的 SSLHandshakeException 文案）：
+                // 此时请求还没发出去，重发是安全的。此前不重试，一次握手抖动就整轮失败并上报崩溃
+                || errorMsg.contains("Remote host terminated the handshake");
+    }
+
+    /**
      * 发送 HTTP 请求并带有重试机制
      * 解决 java.io.IOException: HTTP/1.1 header parser received no bytes 等偶发性网络问题
      */
@@ -126,9 +141,7 @@ public class LLMClient {
             } catch (IOException e) {
                 String errorMsg = e.getMessage();
                 // 常见的偶发性网络错误，值得重试
-                if (errorMsg != null && (errorMsg.contains("header parser received no bytes") ||
-                    errorMsg.contains("Connection reset") ||
-                    errorMsg.contains("EOF reached"))) {
+                if (isTransientNetworkError(errorMsg)) {
 
                     plugin.getLogger().warning("[ReTry] 网络请求失败 (尝试 " + (i + 1) + "/" + maxRetries + "): " + errorMsg + "，正在重试...");
                     if (i < maxRetries - 1) {
