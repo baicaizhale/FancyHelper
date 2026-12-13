@@ -3,6 +3,7 @@ package org.YanPl.api;
 import org.YanPl.FancyHelper;
 import org.YanPl.manager.ConfigManager;
 import org.bukkit.entity.Player;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -15,7 +16,12 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -33,6 +39,7 @@ import static org.mockito.Mockito.when;
 class StreamingHandlerStreamErrorTest {
 
     private StreamingHandler handler;
+    private Handler warningSink;
 
     @BeforeEach
     void setUp() {
@@ -42,6 +49,14 @@ class StreamingHandlerStreamErrorTest {
         when(plugin.getConfigManager()).thenReturn(Mockito.mock(ConfigManager.class));
         when(plugin.getConfigManager().getApiTimeoutSeconds()).thenReturn(120);
         handler = new StreamingHandler(plugin, player);
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (warningSink != null) {
+            Logger.getLogger("TestLogger").removeHandler(warningSink);
+            warningSink = null;
+        }
     }
 
     private void feed(String json) throws Exception {
@@ -172,5 +187,94 @@ class StreamingHandlerStreamErrorTest {
         setUp();
         assertCompletesNormally("data: {\"type\":\"response.output_text.delta\",\"delta\":\"正文\"}\n\n"
                 + "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n");
+    }
+
+    // ======================== SSE 的 event: 字段行（Anthropic 流） ========================
+
+    /** 收集 TestLogger 的 WARN 及以上记录；测完由 tearDown 摘除。 */
+    private List<String> attachWarningCollector() {
+        List<String> warnings = new ArrayList<>();
+        warningSink = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
+                    warnings.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        Logger.getLogger("TestLogger").addHandler(warningSink);
+        return warnings;
+    }
+
+    private String run(String sseBody) throws Exception {
+        @SuppressWarnings("unchecked")
+        HttpResponse<InputStream> response = (HttpResponse<InputStream>) Mockito.mock(HttpResponse.class);
+        when(response.body()).thenReturn(new ByteArrayInputStream(sseBody.getBytes(StandardCharsets.UTF_8)));
+        return handler.processStream(response);
+    }
+
+    @Test
+    @DisplayName("Anthropic 纯工具调用流（每个数据块前带 event: 行、整条流无正文）不触发非SSE回退，也不刷 WARN")
+    void testAnthropicEventLinesToolUseOnly() throws Exception {
+        List<String> warnings = attachWarningCollector();
+        String text = run("event: message_start\n"
+                + "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":0}}}\n\n"
+                + "event: content_block_start\n"
+                + "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n"
+                + "event: content_block_delta\n"
+                + "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"The player wants\"}}\n\n"
+                + "event: content_block_stop\n"
+                + "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+                + "event: content_block_start\n"
+                + "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"run\",\"input\":{}}}\n\n"
+                + "event: content_block_delta\n"
+                + "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\": \\\"time query daytime\\\"}\"}}\n\n"
+                + "event: content_block_stop\n"
+                + "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+                + "event: message_delta\n"
+                + "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"input_tokens\":138,\"cache_read_input_tokens\":3456,\"output_tokens\":40}}\n\n"
+                + "event: message_stop\n"
+                + "data: {\"type\":\"message_stop\"}\n\n");
+        assertEquals("", text, "纯工具调用回复没有正文");
+        assertEquals(1, handler.getNativeToolCalls().size(), "工具调用仍从 data: 行里解析出来");
+        assertEquals("run", handler.getNativeToolCalls().get(0).name());
+        assertEquals("{\"command\": \"time query daytime\"}", handler.getNativeToolCalls().get(0).argumentsJson());
+        assertEquals("tool_calls", handler.getFinishReason());
+        assertTrue(warnings.stream().noneMatch(w -> w.contains("[Stream]")), "不应出现流解析 WARN: " + warnings);
+    }
+
+    @Test
+    @DisplayName("带 event: 行与正文的 Anthropic 流照常完成，event: 行不影响文本提取")
+    void testAnthropicEventLinesWithText() throws Exception {
+        List<String> warnings = attachWarningCollector();
+        String text = run("event: message_start\n"
+                + "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":0}}}\n\n"
+                + "event: content_block_delta\n"
+                + "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"你好\"}}\n\n"
+                + "event: content_block_delta\n"
+                + "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"，世界\"}}\n\n"
+                + "event: message_delta\n"
+                + "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n"
+                + "event: message_stop\n"
+                + "data: {\"type\":\"message_stop\"}\n\n");
+        assertEquals("你好，世界", text);
+        assertEquals("stop", handler.getFinishReason());
+        assertTrue(warnings.stream().noneMatch(w -> w.contains("[Stream]")), "不应出现流解析 WARN: " + warnings);
+    }
+
+    @Test
+    @DisplayName("非SSE回退仍可用：没有 data: 前缀的裸 JSON 行照常被当作响应体解析，不被当作 SSE 字段行丢弃")
+    void testNonSseFallbackStillWorks() throws Exception {
+        // 回退解析只认分块/通用格式（见 extractTextFromSSE 注释），这里用 OpenAI 分块形态的裸 JSON 行
+        String text = run("{\"choices\":[{\"delta\":{\"content\":\"整段回复\"}}]}");
+        assertEquals("整段回复", text);
     }
 }

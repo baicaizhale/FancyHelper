@@ -358,6 +358,12 @@ public class StreamingHandler {
                     if (line.startsWith(":")) {
                         continue;
                     }
+                    // SSE 的其他字段行（Anthropic 流每个数据块前都带 event: message_start 之类）：
+                    // 载荷只认 data: 行。此前 event: 行在首个 data: 之前出现时会落进 nonSseFallback，
+                    // 纯工具调用回复（整条流没有正文）收尾时被当成非流式 JSON 解析，一次刷三条 WARN
+                    if (line.startsWith("event:") || line.startsWith("id:") || line.startsWith("retry:")) {
+                        continue;
+                    }
 
                     if (line.startsWith("data:")) {
                         // 真实模型数据到达 → 重置看门狗计时
