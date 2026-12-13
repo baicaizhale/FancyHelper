@@ -999,7 +999,7 @@ public class InitWizardManager {
     private void renderProviderChoose(Player player, WizardSession session) {
         sendCardTop(player, Step.PROVIDER);
         player.sendMessage(I18n.t("wizard.provider.question"));
-        if (plugin.getFancyConsoleManager().hasApiKey()) {
+        if (ConfigManager.FANCY_CONSOLE_ENABLED && plugin.getFancyConsoleManager().hasApiKey()) {
             player.sendMessage(I18n.t("wizard.fancyreg.note.bound"));
         }
         player.sendMessage("");
@@ -1340,7 +1340,8 @@ public class InitWizardManager {
         switch (next) {
             case PROVIDER -> {
                 // 已绑定过 Fancy 时免问注册，直接进 AI 提供商选择
-                if (plugin.getFancyConsoleManager().hasApiKey()) {
+                // FancyConsole 服务停运时与已绑定一样免问注册，直接进 AI 提供商选择
+                if (plugin.getFancyConsoleManager().hasApiKey() || !ConfigManager.FANCY_CONSOLE_ENABLED) {
                     session.providerSub = ProviderSub.CHOOSE;
                     renderProviderChoose(player, session);
                 } else {
