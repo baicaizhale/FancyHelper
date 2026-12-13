@@ -139,8 +139,6 @@ public class UpdateManager implements Listener {
      * 从 Cloudflare Worker API 获取版本信息
      */
     private boolean fetchFromWorkerApi(Player sender) {
-        // FancyConsole 服务停运：fancy-version 更新源不再访问，直接走 GitHub
-        if (!ConfigManager.FANCY_CONSOLE_ENABLED) return false;
         try {
             String apiUrl = plugin.getConfigManager().getPluginVersionApi();
             String body = tryFetchString(apiUrl);
@@ -269,9 +267,7 @@ public class UpdateManager implements Listener {
                 String directUrl = downloadUrl;
 
                 // 第三层：CDN 留底（fancy.baicaizhale.top/latest）
-                // FancyConsole 停运时 CDN 留底不可用，退化为再试一次直连
-                String primaryUrl = ConfigManager.FANCY_CONSOLE_ENABLED
-                        ? plugin.getConfigManager().getPluginCdnBase() + "latest" : directUrl;
+                String primaryUrl = plugin.getConfigManager().getPluginCdnBase() + "latest";
 
                 HttpResponse<InputStream> response = fetchInputStreamWithFallback(mirrorUrl, directUrl, primaryUrl);
 

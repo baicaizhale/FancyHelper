@@ -35,28 +35,22 @@ public class ConfigManager {
     private static final String PLUGIN_CDN_BASE = "https://fancy.baicaizhale.top/";
 
     /**
-     * FancyConsole 服务总开关（写死在代码里，不做成配置项）。作者的服务器已停运：
-     * Fancy 模型、注册绑定、健康监控、公告、统计/错误上报、fancy-version 更新源与下载 CDN、
-     * Skill 主源、ProtocolLib 下载镜像、文件预览上传、搜索/抓取代理一律停用；
-     * provider.* 里还写着 fancy 的配置自动落到 BYOK。服务恢复后改回 true 即可。
+     * FancyConsole 服务总开关（写死在代码里，不做成配置项）。FancyConsole 的源站服务器
+     * 没有续费已下线（api.fancy / console.fancy 以及 8443 直连都不可达）：
+     * Fancy 模型、Fancy 搜索、注册绑定与 key 校验、健康监控、统计上报一律停用；
+     * provider.ai / provider.search 里还写着 fancy 的配置自动落到 BYOK。服务恢复后改回 true 即可。
+     * 其余跑在 Cloudflare 上的自家服务（版本接口与下载 CDN、公告、错误上报、Skill 源、
+     * 文件预览、各代理）不经过源站，照常使用。
      */
     public static final boolean FANCY_CONSOLE_ENABLED = false;
 
-    /** 停用期间，provider.* 的 Fancy 取值（fancy / fancy-xxx）落到对应的 BYOK 默认值 */
+    /** 停用期间，provider.ai / provider.search 的 Fancy 取值（fancy / fancy-xxx）落到 BYOK 默认值 */
     private static String offFallback(String value, String fallback) {
         if (FANCY_CONSOLE_ENABLED || value == null) {
             return value;
         }
         String v = value.trim().toLowerCase();
         return v.equals("fancy") || v.startsWith("fancy-") ? fallback : value;
-    }
-
-    /** 停用期间，仍指向 FancyConsole（*.baicaizhale.top）的代理地址视为未填 */
-    private String withoutFancyHost(String url) {
-        if (FANCY_CONSOLE_ENABLED || url == null) {
-            return url;
-        }
-        return url.toLowerCase().contains(".baicaizhale.top") ? "" : url;
     }
 
     public ConfigManager(FancyHelper plugin) {
@@ -127,7 +121,7 @@ public class ConfigManager {
      * @return fancy | deepseek | none
      */
     public String getJinaProvider() {
-        return offFallback(config.getString("provider.jina", "fancy"), "deepseek");
+        return config.getString("provider.jina", "deepseek");
     }
 
     /**
@@ -491,7 +485,7 @@ public class ConfigManager {
     }
 
     public String getCloudflareProxyUrl() {
-        return withoutFancyHost(config.getString("cloudflare.proxy_url", ""));
+        return config.getString("cloudflare.proxy_url", "");
     }
 
     public String getCloudflareModel() {
@@ -634,7 +628,7 @@ public class ConfigManager {
      * @return 代理地址（留空则使用默认公共代理）
      */
     public String getJinaProxyUrl() {
-        return withoutFancyHost(config.getString("jina.proxy_url", ""));
+        return config.getString("jina.proxy_url", "https://jina.proxy.baicaizhale.top");
     }
 
     /**
@@ -709,7 +703,7 @@ public class ConfigManager {
      * 获取 Skill 主下载源
      */
     public String getSkillPrimaryMirror() {
-        return FANCY_CONSOLE_ENABLED ? SKILL_PRIMARY_MIRROR : SKILL_REPO_BASE;
+        return SKILL_PRIMARY_MIRROR;
     }
 
     /**
@@ -808,7 +802,7 @@ public class ConfigManager {
      * @return 代理地址（如为空则使用官方地址）
      */
     public String getTavilyProxyUrl() {
-        return withoutFancyHost(config.getString("tavily.proxy_url", ""));
+        return config.getString("tavily.proxy_url", "");
     }
 
     /**

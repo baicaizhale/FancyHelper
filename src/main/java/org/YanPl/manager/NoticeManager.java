@@ -51,8 +51,6 @@ public class NoticeManager {
      * 启动定期拉取公告任务
      */
     public void startPeriodicFetch() {
-        // FancyConsole 服务停运：公告源已不存在，不启动拉取
-        if (!ConfigManager.FANCY_CONSOLE_ENABLED) return;
         if (fetchTask != null) {
             fetchTask.cancel();
         }

@@ -1975,8 +1975,17 @@ public class CLICommand implements CommandExecutor, TabCompleter {
                     ok = false;
                 }
                 boolean done = ok;
-                Bukkit.getScheduler().runTask(plugin, () -> sender.sendMessage(done
-                        ? I18n.t("cli.lib.done") : I18n.t("cli.lib.fail", "GitHub")));
+                Bukkit.getScheduler().runTask(plugin, () -> {
+                    if (done) {
+                        sender.sendMessage(I18n.t("cli.lib.done"));
+                        sender.sendMessage(I18n.t("cli.lib.restart"));
+                        return;
+                    }
+                    // 引导器在 settings.protocol_lib_auto_install=false 时会直接跳过，把原因说出来
+                    String why = plugin.getConfig().getBoolean("settings.protocol_lib_auto_install", true)
+                            ? "GitHub" : "settings.protocol_lib_auto_install=false";
+                    sender.sendMessage(I18n.t("cli.lib.fail", why));
+                });
             });
             return;
         }

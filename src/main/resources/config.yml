@@ -19,8 +19,8 @@ settings:
   context_window_warning_threshold: 500
   # 上下文窗口大小上限
   context_window_limit: 200000
-  # 是否启用匿名错误上报，帮助开发者改进插件（FancyConsole 服务已停运，当前不生效）
-  auto_report: false
+  # 是否启用匿名错误上报，帮助开发者改进插件
+  auto_report: true
   # 是否启用统计数据上报到 FancyConsole（服务已停运，当前不生效）
   stats_report: false
   # 是否启用自动更新检查
@@ -84,7 +84,7 @@ provider:
   ai: deepseek
   # 搜索: deepseek（与对话共用 DeepSeek Key）| tavily | metaso
   search: deepseek
-  # 网页抓取源: deepseek（与对话共用 DeepSeek Key）| none（none 关闭网页抓取）
+  # 网页抓取源: deepseek（与对话共用 DeepSeek Key）| fancy（走下方 Jina 代理）| none（none 关闭网页抓取）
   jina: deepseek
 
 # FancyConsole 提供商配置（服务已停运，当前不可用；provider.ai 请选 BYOK 提供商）
@@ -102,8 +102,8 @@ cloudflare:
   # 如果你有疑问，可以看看 https://blog.baicaizhale.top/post/create-cf-key-for-fhai
   cf_key: cfat_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
   # 代理地址（可选），如果设置则所有请求会经过此代理转发到 Cloudflare Workers AI
-  # 代理必须兼容 /v1/chat/completions 和 /v1/responses 端点，留空则直连 Cloudflare 官方
-  proxy_url: ""
+  # 代理必须兼容 /v1/chat/completions 和 /v1/responses 端点
+  proxy_url: "https://ptc.fancy.baicaizhale.top"
   # 使用的模型名称，理论上可以是任何一个Text-Generation模型；注意当原生函数调用开启时，模型必须支持函数调用
   model: "@cf/qwen/qwen3.8-27b"
 
@@ -147,10 +147,10 @@ deepseek:
   # 搜索结果是否携带网页正文（会显著增大响应体积，一般无需开启）
   search_need_content: false
 
-# Jina Reader 抓取配置（FancyConsole 服务已停运，provider.jina 请用 deepseek）
+# Jina Reader 抓取配置（provider.jina 为 fancy 时使用的抓取端点）
 jina:
-  # 自建 Jina Reader 代理地址；provider.jina 为 fancy 且留空时走 r.jina.ai 公共端点
-  proxy_url: ""
+  # 代理地址，留空则直连 r.jina.ai 公共端点
+  proxy_url: "https://jina.proxy.baicaizhale.top"
 
 # Metaso AI 搜索配置（秘塔AI搜索API，提供更强大的AI网络搜索能力，开启时优先级最高）
 metaso:
@@ -170,13 +170,13 @@ tavily:
   # Tavily API 密钥，从 https://app.tavily.com/home 获取
   api_key: "tvly-dev-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
   # Tavily API 代理地址，用于解决国内网络访问问题，留空则使用官方地址
-  proxy_url: "" 
+  proxy_url: "https://tavilyproxy.baicaizhale.top" 
   # 搜索结果数量限制（1-10）
   max_results: 7
   # 是否包含原始内容（可能增加响应时间）
   include_raw_content: false
 
-# 公告配置（公告来自 FancyConsole，服务已停运，当前不生效）
+# 公告配置
 notice:
   # 每隔多久从服务器拉取公告（单位：分钟），默认 5 分钟
   refresh_interval: 5
