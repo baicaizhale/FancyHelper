@@ -121,6 +121,34 @@ public class ResponseParser {
     }
 
     /**
+     * 把 Anthropic 的 stop_reason 统一成 OpenAI 的 finish_reason 叫法：
+     * end_turn / stop_sequence / pause_turn → stop，tool_use → tool_calls，
+     * max_tokens → length，refusal → content_filter；未知值原样返回。
+     *
+     * 上层（CLIManager）只按 OpenAI 叫法判断：end_turn 原样透出会被当成"未预期的结束原因"
+     * 每轮刷一条 WARN（DeepSeek Anthropic 兼容端点实测每次正常回复都以 end_turn 结束）。
+     */
+    public static String normalizeAnthropicStopReason(String stopReason) {
+        if (stopReason == null) {
+            return null;
+        }
+        switch (stopReason) {
+            case "end_turn":
+            case "stop_sequence":
+            case "pause_turn":
+                return "stop";
+            case "tool_use":
+                return "tool_calls";
+            case "max_tokens":
+                return "length";
+            case "refusal":
+                return "content_filter";
+            default:
+                return stopReason;
+        }
+    }
+
+    /**
      * 提取 finish_reason 字段
      */
     private String extractFinishReason(JsonObject responseJson) {
@@ -134,10 +162,9 @@ public class ResponseParser {
                 }
             }
         }
-        // Anthropic：顶层 stop_reason，max_tokens 映射为 OpenAI 的 length 语义
+        // Anthropic：顶层 stop_reason，统一成 OpenAI 的 finish_reason 叫法
         if (responseJson.has("stop_reason") && !responseJson.get("stop_reason").isJsonNull()) {
-            String stopReason = responseJson.get("stop_reason").getAsString();
-            return "max_tokens".equals(stopReason) ? "length" : stopReason;
+            return normalizeAnthropicStopReason(responseJson.get("stop_reason").getAsString());
         }
         // OpenAI Responses：status=incomplete + incomplete_details.reason=max_output_tokens 表示截断
         if (responseJson.has("status") && !responseJson.get("status").isJsonNull()

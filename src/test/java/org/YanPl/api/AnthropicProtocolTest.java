@@ -255,6 +255,52 @@ class AnthropicProtocolTest {
     }
 
     @Test
+    @DisplayName("stop_reason=end_turn / tool_use 不算截断")
+    void testParseNormalStopNotTruncated() {
+        AIResponse endTurn = parser.parseResponse(parse("""
+            {"type":"message","content":[{"type":"text","text":"正常回复"}],"stop_reason":"end_turn"}
+            """));
+        assertNotNull(endTurn);
+        assertFalse(endTurn.isTruncated());
+        assertEquals("正常回复", endTurn.getContent());
+
+        AIResponse toolUse = parser.parseResponse(parse("""
+            {"type":"message","content":[{"type":"tool_use","id":"toolu_03","name":"run","input":{"command":"say hi"}}],"stop_reason":"tool_use"}
+            """));
+        assertNotNull(toolUse);
+        assertFalse(toolUse.isTruncated());
+        assertEquals(1, toolUse.getToolCalls().size());
+    }
+
+    @Test
+    @DisplayName("stop_reason 统一成 OpenAI 叫法：上层只按 stop/length/tool_calls/content_filter 判断")
+    void testStopReasonNormalized() throws Exception {
+        Method m = ResponseParser.class.getDeclaredMethod("extractFinishReason", JsonObject.class);
+        m.setAccessible(true);
+        assertEquals("stop", m.invoke(parser, parse("{\"content\":[],\"stop_reason\":\"end_turn\"}")));
+        assertEquals("stop", m.invoke(parser, parse("{\"content\":[],\"stop_reason\":\"stop_sequence\"}")));
+        assertEquals("stop", m.invoke(parser, parse("{\"content\":[],\"stop_reason\":\"pause_turn\"}")));
+        assertEquals("tool_calls", m.invoke(parser, parse("{\"content\":[],\"stop_reason\":\"tool_use\"}")));
+        assertEquals("length", m.invoke(parser, parse("{\"content\":[],\"stop_reason\":\"max_tokens\"}")));
+        assertEquals("content_filter", m.invoke(parser, parse("{\"content\":[],\"stop_reason\":\"refusal\"}")));
+        assertNull(m.invoke(parser, parse("{\"content\":[]}")));
+    }
+
+    @Test
+    @DisplayName("Anthropic 全部停止原因映射后都落在 CLIManager 认得的取值里")
+    void testEveryAnthropicStopReasonIsKnownToCli() {
+        // CLIManager.handleStreamFinishReason 显式处理的取值；其余都会按"未预期的结束原因"记 WARN
+        java.util.Set<String> known = new java.util.HashSet<>(java.util.Arrays.asList(
+                "stop", "length", "tool_calls", "content_filter", "insufficient_system_resource"));
+        for (String stopReason : new String[]{"end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn", "refusal"}) {
+            assertTrue(known.contains(ResponseParser.normalizeAnthropicStopReason(stopReason)), stopReason);
+        }
+        // 未知值不吞掉：原样透出，让上层 WARN 把它暴露出来
+        assertEquals("some_future_reason", ResponseParser.normalizeAnthropicStopReason("some_future_reason"));
+        assertNull(ResponseParser.normalizeAnthropicStopReason(null));
+    }
+
+    @Test
     @DisplayName("usage 使用 input_tokens/output_tokens 字段名")
     void testParseUsage() {
         AIResponse response = parser.parseResponse(parse("""

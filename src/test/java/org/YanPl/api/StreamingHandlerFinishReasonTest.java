@@ -108,14 +108,37 @@ class StreamingHandlerFinishReasonTest {
     }
 
     @Test
-    @DisplayName("Anthropic end_turn / tool_use / refusal 的映射")
+    @DisplayName("Anthropic 正常结束 / 工具调用 / 拒答统一成 OpenAI 叫法")
     void testAnthropicOtherStopReasons() throws Exception {
+        // end_turn 是 Anthropic 每次正常回复的结束原因：上层只认 stop，原样透出会每轮刷 WARN
         feed("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}");
-        assertEquals("end_turn", handler.getFinishReason());
+        assertEquals("stop", handler.getFinishReason());
+        feed("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"stop_sequence\"}}");
+        assertEquals("stop", handler.getFinishReason());
         feed("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}");
-        assertEquals("tool_use", handler.getFinishReason());
+        assertEquals("tool_calls", handler.getFinishReason());
         feed("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}");
         assertEquals("content_filter", handler.getFinishReason());
+        assertFalse(handler.isTruncated());
+    }
+
+    @Test
+    @DisplayName("Anthropic 协议完整流结束后原因落在上层认得的取值里")
+    void testAnthropicFullStreamReasonsAreKnownToCli() throws Exception {
+        // CLIManager.handleStreamFinishReason 显式处理的取值；其余都会按"未预期的结束原因"记 WARN
+        java.util.Set<String> known = new java.util.HashSet<>(
+                java.util.Arrays.asList("stop", "length", "tool_calls", "content_filter", "insufficient_system_resource"));
+        String[][] streams = {
+                {"end_turn", "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"},
+                {"tool_use", "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"},
+                {"max_tokens", "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"},
+                {"refusal", "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"},
+        };
+        for (String[] c : streams) {
+            setUp();
+            runStream(c[1]);
+            assertTrue(known.contains(handler.getFinishReason()), c[0] + " → " + handler.getFinishReason());
+        }
     }
 
     // ======================== OpenAI Responses ========================

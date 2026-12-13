@@ -961,10 +961,9 @@ public class StreamingHandler {
                     if (json.has("delta") && json.get("delta").isJsonObject()) {
                         JsonObject delta = json.getAsJsonObject("delta");
                         if (delta.has("stop_reason") && !delta.get("stop_reason").isJsonNull()) {
-                            // Anthropic 的 max_tokens 截断与 refusal（内容审核拒答）映射到 OpenAI 语义
-                            String stopReason = delta.get("stop_reason").getAsString();
-                            recordFinishReason("max_tokens".equals(stopReason) ? "length"
-                                    : "refusal".equals(stopReason) ? "content_filter" : stopReason);
+                            // Anthropic 的 stop_reason 统一成 OpenAI 叫法（end_turn → stop 等），上层只认后者
+                            recordFinishReason(ResponseParser.normalizeAnthropicStopReason(
+                                    delta.get("stop_reason").getAsString()));
                         }
                     }
                     // 最终用量以最后一条 message_delta 为准（DeepSeek 兼容端点实测：最终输入量与
