@@ -2239,6 +2239,7 @@ public class I18n {
         Map.entry("wizard.provider.2", "自定 OpenAI 兼容之端点"),
         Map.entry("wizard.provider.3", "Cloudflare Workers AI"),
         Map.entry("wizard.provider.4", "Anthropic 协议之端点（Claude）"),
+        Map.entry("wizard.provider.4.desc", "官方 API 或任意兼容之网关"),
         Map.entry("wizard.provider.3.desc", "有免费之额"),
         Map.entry("wizard.fancy.question", "先取 Fancy API Key，而后直书于此"),
         Map.entry("wizard.fancy.click", "§b§n[点此启注册之页]"),

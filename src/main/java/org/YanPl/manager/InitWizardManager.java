@@ -50,6 +50,16 @@ public class InitWizardManager {
     /** 总步骤数（语言/AI/搜索/抓取 + 猫娘/错误上报/统计/自动升级） */
     private static final int TOTAL_STEPS = 8;
 
+    /** 统计上报走 FancyConsole 源站：服务停运时不问这一步，总步数与后面步骤的序号各减一 */
+    private static int totalSteps() {
+        return ConfigManager.FANCY_CONSOLE_ENABLED ? TOTAL_STEPS : TOTAL_STEPS - 1;
+    }
+
+    /** 卡片上显示的步骤序号：跳过统计那一步后，自动升级由第 8 步变为第 7 步 */
+    private static int displayNumberOf(Step step) {
+        return step == Step.UPGRADE ? totalSteps() : step.displayNumber;
+    }
+
     private final FancyHelper plugin;
     private final Map<UUID, WizardSession> sessions = new ConcurrentHashMap<>();
 
@@ -219,7 +229,9 @@ public class InitWizardManager {
             case MEOW:
                 return handleAdvanced(player, session, input, "meow", Step.REPORT);
             case REPORT:
-                return handleAdvanced(player, session, input, "auto_report", Step.STATS);
+                // 统计上报服务已停运时不再问，直接进下一步
+                return handleAdvanced(player, session, input, "auto_report",
+                        ConfigManager.FANCY_CONSOLE_ENABLED ? Step.STATS : Step.UPGRADE);
             case STATS:
                 return handleAdvanced(player, session, input, "stats_report", Step.UPGRADE);
             case UPGRADE:
@@ -1009,6 +1021,8 @@ public class InitWizardManager {
                 "/cli select 2", I18n.t("wizard.option.hint")));
         player.spigot().sendMessage(clickable(" §x[3] §f" + I18n.t("wizard.provider.3") + providerDescSuffix("wizard.provider.3.desc"),
                 "/cli select 3", I18n.t("wizard.option.hint")));
+        player.spigot().sendMessage(clickable(" §x[4] §f" + I18n.t("wizard.provider.4") + providerDescSuffix("wizard.provider.4.desc"),
+                "/cli select 4", I18n.t("wizard.option.hint")));
         sendCardFooter(player, false);
     }
 
@@ -1256,17 +1270,18 @@ public class InitWizardManager {
     private void sendCardTop(Player player, Step step) {
         sendDivider(player);
         sendHeader(player);
-        if (step.displayNumber > 0) {
+        int number = displayNumberOf(step);
+        if (number > 0) {
             player.sendMessage(ColorUtil.translateCustomColors(
-                    I18n.t("wizard.step.progress", step.displayNumber, TOTAL_STEPS)
-                            + "  " + progressDots(step.displayNumber)));
+                    I18n.t("wizard.step.progress", number, totalSteps())
+                            + "  " + progressDots(number)));
         }
         player.sendMessage("");
     }
 
     private String progressDots(int current) {
         StringBuilder sb = new StringBuilder();
-        for (int i = 1; i <= TOTAL_STEPS; i++) {
+        for (int i = 1; i <= totalSteps(); i++) {
             if (i < current) sb.append("§x●");
             else if (i == current) sb.append("§z●");
             else sb.append("§8○");
@@ -1299,7 +1314,9 @@ public class InitWizardManager {
             String off = I18n.t("wizard.summary.disabled");
             player.sendMessage(I18n.t("wizard.basic.meow", cm.isMeowEnabled() ? on : off));
             player.sendMessage(I18n.t("wizard.basic.report", cm.isAutoReportEnabled() ? on : off));
-            player.sendMessage(I18n.t("wizard.basic.stats", cm.isStatsReportEnabled() ? on : off));
+            if (ConfigManager.FANCY_CONSOLE_ENABLED) {
+                player.sendMessage(I18n.t("wizard.basic.stats", cm.isStatsReportEnabled() ? on : off));
+            }
             player.sendMessage(I18n.t("wizard.basic.upgrade", cm.isAutoUpgrade() ? on : off));
         }
     }
